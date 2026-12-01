@@ -31,6 +31,8 @@ install:
 		sed 's|^ACSLE_LIBDIR=.*|ACSLE_LIBDIR=$(LIBDIR)|' acsle.conf > $(DESTDIR)$(CONFDIR)/acsle.conf; \
 		chmod 644 $(DESTDIR)$(CONFDIR)/acsle.conf; \
 	fi
+	@# Never overwrite a blacklist someone has filled in
+	[ -e $(DESTDIR)$(CONFDIR)/blacklist.conf ] || install -m 644 blacklist.conf $(DESTDIR)$(CONFDIR)/blacklist.conf
 	for d in $(LOGDIRS); do install -d -m 755 $(DESTDIR)$$d; done
 
 uninstall:

@@ -1,7 +1,8 @@
 # `acsle` command reference
 
 `acsle` is a read-only tool for browsing the SSH sessions that ttylog records.
-It never changes or deletes logs.
+It never changes or deletes logs. The only file it writes is the command
+blacklist, and only when you ask it to.
 
 ```
 acsle sessions    list recorded sessions (alias: acsle ls)
@@ -10,6 +11,7 @@ acsle trace N     terminal replay of session N
 acsle grep PAT    search commands across sessions
 acsle export      merge sessions into one CSV / JSON file
 acsle tui         interactive browser: pick a time range, scroll its commands
+acsle blacklist   commands that are never logged or shown
 ```
 
 Run `acsle <command> -h` to see the options for any command.
@@ -162,6 +164,7 @@ sudo acsle tui -a --from today                # every user, today
 | Home/End, `g`/`G` | First / last command |
 | Enter | Full output of the selected command |
 | `o` | Show or hide the output pane |
+| `x` | Blacklist screen: see, add (`a`) and remove (`d`) blacklisted commands |
 | `r` | Reload sessions from disk (for a session that is still running) |
 | `?` / `q` | Help / quit |
 
@@ -172,6 +175,47 @@ means no limit. In a prompt, Esc cancels and Ctrl-U clears the line.
 `tui` takes the same `-u`, `-a`, `--host` and `-s` filters as the other
 commands. It uses Python's built-in `curses` module and needs an
 interactive terminal, so it can't be piped.
+
+## `acsle blacklist`
+
+Some commands shouldn't be logged, for example ones that would reveal
+proprietary tooling. List them in `/etc/acsle/blacklist.conf` (the
+`BLACKLIST_FILE` setting in `acsle.conf`), one pattern per line:
+
+| Pattern | Matches |
+|---|---|
+| `proptool` | The word `proptool` anywhere in the command: `proptool -x`, `sudo proptool`, `ls \| /opt/bin/proptool` |
+| `git push` | The words `git push` next to each other, but not `git pull` |
+| `prop*` | Wildcards within one word: `propgen`, `prop-ctl` |
+| `/opt/vendor/run` | A word containing `/` must be that exact path |
+| `re:token=\S+` | A Python regular expression, searched anywhere in the command |
+
+Words match whole words only, so `proptool` doesn't match `proptool.conf`.
+Use `prop*` or `re:` for that.
+
+```sh
+acsle blacklist                                # list the patterns
+sudo acsle blacklist add proptool 'git push'   # add one or more
+sudo acsle blacklist rm 'git push'             # remove
+```
+
+You can also edit the file by hand, or press `x` in `sudo acsle tui` to see
+the patterns, how many commands each one hides, and add or remove them.
+Anyone can view the list; changing it needs root.
+
+What a pattern does:
+
+- **Sessions being recorded:** a matching command and its output are never
+  written to the CSV. Changes apply to running sessions straight away.
+- **Older sessions:** `show`, `grep`, `export`, `sessions` (the `CMDS` count)
+  and `tui` hide matching commands. If you remove a pattern, those commands
+  come back, but only if their session was recorded before the pattern was
+  added.
+- **Traces:** `acsle trace` replaces a matching command and its output with
+  `[blacklisted command hidden]`, and hides any other line that matches.
+  The `.trace` file itself is a byte-for-byte terminal recording and still
+  contains everything, so **`acsle trace --raw` and reading the file
+  directly show blacklisted commands.**
 
 ## Recipes
 
@@ -210,7 +254,8 @@ watch -n 2 'acsle show 4 | tail -15'
 | `/var/log/ttylog/ttylog.<host>.<user>.<N>.trace` | `sessions`, `trace` |
 | `/var/log/analyze_cont/analyze.<user>.<N>.csv` | `show`, `grep`, `export` |
 
-Both directories are set in `/etc/acsle/acsle.conf` (`TRACE_DIR`, `CSV_DIR`).
+Both directories are set in `/etc/acsle/acsle.conf` (`TRACE_DIR`, `CSV_DIR`),
+along with `BLACKLIST_FILE`.
 To browse logs copied off a machine, point `acsle` at another config:
 
 ```sh

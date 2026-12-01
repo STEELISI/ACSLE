@@ -4,12 +4,14 @@
 
 Reads the traces in TRACE_DIR (ttylog.<host>.<user>.<N>.trace) and the
 per-command CSVs in CSV_DIR (analyze.<user>.<N>.csv), with both directories
-taken from /etc/acsle/acsle.conf. Never modifies anything.
+taken from /etc/acsle/acsle.conf. Never modifies the logs; the only file it
+writes is the command blacklist (`acsle blacklist add/rm`, or `acsle tui`).
 """
 
 import argparse
 import csv
 import datetime
+import fnmatch
 import glob
 import json
 import os
@@ -17,6 +19,7 @@ import pwd
 import re
 import signal
 import sys
+import tempfile
 
 try:
     import curses
@@ -27,6 +30,7 @@ CONF_PATH = os.environ.get('ACSLE_CONF', '/etc/acsle/acsle.conf')
 DEFAULTS = {
     'TRACE_DIR': '/var/log/ttylog',
     'CSV_DIR': '/var/log/analyze_cont',
+    'BLACKLIST_FILE': '/etc/acsle/blacklist.conf',
 }
 
 # Column order written by write_to_csv() in analyze_continuous.py. New CSVs
@@ -55,6 +59,109 @@ def load_config():
     return conf
 
 
+# Keep blacklist_matcher() in sync with the copy in analyze_continuous.py,
+# which applies the same patterns while a session is recorded.
+BLACKLIST_TOKEN_RE = re.compile(r"[^\s|;&()`<>]+")
+
+
+def blacklist_matcher(pattern):
+    """Return a function telling whether a command line matches one blacklist pattern.
+
+    re:REGEX searches the whole command. Anything else is a run of words that
+    must appear, in order, as whole words of the command; shell wildcards work
+    within a word, and a word without a / also matches a path ending in it.
+    """
+    if pattern.startswith('re:'):
+        rx = re.compile(pattern[3:])
+        return lambda cmd: rx.search(cmd) is not None
+    want = pattern.split()
+    if not want:
+        raise ValueError('empty pattern')
+
+    def word_ok(p, tok):
+        return fnmatch.fnmatchcase(tok, p) or ('/' not in p and fnmatch.fnmatchcase(tok.rsplit('/', 1)[-1], p))
+
+    def match(cmd):
+        toks = [t.strip('\'"') for t in BLACKLIST_TOKEN_RE.findall(cmd)]
+        n = len(want)
+        return any(all(word_ok(p, t) for p, t in zip(want, toks[i:i + n]))
+                   for i in range(len(toks) - n + 1))
+    return match
+
+
+class Blacklist:
+    """The patterns in BLACKLIST_FILE. Saving keeps the file's comments."""
+
+    def __init__(self, path):
+        self.path = path
+        self.version = 0
+        self.reload()
+
+    def reload(self):
+        self.lines, self.patterns, self.errors = [], [], []
+        try:
+            with open(self.path, errors='replace') as f:
+                self.lines = f.read().splitlines()
+        except FileNotFoundError:
+            pass
+        except PermissionError:
+            self.errors.append('{}: permission denied'.format(self.path))
+        for line in self.lines:
+            pattern = line.strip()
+            if not pattern or pattern.startswith('#'):
+                continue
+            try:
+                self.patterns.append((pattern, blacklist_matcher(pattern)))
+            except (re.error, ValueError) as e:
+                self.errors.append('{}: {}'.format(pattern, e))
+        self.version += 1
+
+    def matches(self, cmd):
+        return any(m(cmd) for _, m in self.patterns)
+
+    @property
+    def names(self):
+        return [p for p, _ in self.patterns]
+
+    @property
+    def writable(self):
+        return os.access(os.path.dirname(os.path.abspath(self.path)), os.W_OK)
+
+    def add(self, pattern):
+        pattern = pattern.strip()
+        if not pattern or pattern.startswith('#'):
+            raise ValueError('empty pattern')
+        try:
+            blacklist_matcher(pattern)
+        except re.error as e:
+            raise ValueError('bad regular expression: {}'.format(e))
+        if pattern in self.names:
+            raise ValueError('{!r} is already in the blacklist'.format(pattern))
+        self._save(self.lines + [pattern])
+
+    def remove(self, pattern):
+        pattern = pattern.strip()
+        if pattern not in self.names:
+            raise ValueError('{!r} is not in the blacklist'.format(pattern))
+        self._save([l for l in self.lines if l.strip() != pattern])
+
+    def _save(self, lines):
+        if not self.writable:
+            raise PermissionError(13, 'permission denied', self.path)
+        # Write a temp file and rename it, so a reader never sees half a file
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(self.path)), prefix='.blacklist.')
+        try:
+            with os.fdopen(fd, 'w') as f:
+                f.write('\n'.join(lines) + '\n')
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, self.path)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+        self.reload()
+
+
 class Session:
     def __init__(self, trace_path, host, user, number):
         self.trace_path = trace_path
@@ -62,7 +169,9 @@ class Session:
         self.user = user
         self.number = number
         self.csv_path = None
+        self.blacklist = None
         self._rows = None
+        self._visible = (None, None)
         self._head = None
         self._tail = None
 
@@ -108,6 +217,16 @@ class Session:
         return int(os.path.getmtime(self.trace_path))
 
     def rows(self):
+        """Commands of this session, minus the blacklisted ones"""
+        if self.blacklist is None or not self.blacklist.patterns:
+            return self.all_rows()
+        version, rows = self._visible
+        if version != self.blacklist.version:
+            rows = [r for r in self.all_rows() if not self.blacklist.matches(r['command'])]
+            self._visible = (self.blacklist.version, rows)
+        return rows
+
+    def all_rows(self):
         if self._rows is None:
             self._rows = []
             if self.csv_path:
@@ -129,7 +248,9 @@ class Session:
         return path
 
 
-def discover(conf):
+def discover(conf, blacklist=None):
+    if blacklist is None:
+        blacklist = Blacklist(conf['BLACKLIST_FILE'])
     sessions = []
     for path in glob.glob(os.path.join(conf['TRACE_DIR'], 'ttylog.*.trace')):
         name = os.path.basename(path)[len('ttylog.'):-len('.trace')]
@@ -137,6 +258,7 @@ def discover(conf):
         if len(parts) != 3 or not parts[2].isdigit():
             continue
         s = Session(path, parts[0], parts[1], int(parts[2]))
+        s.blacklist = blacklist
         csv_path = os.path.join(conf['CSV_DIR'], 'analyze.{}.{}.csv'.format(s.user, s.number))
         if os.path.exists(csv_path):
             s.csv_path = csv_path
@@ -254,11 +376,33 @@ def clean_trace(text):
     return '\n'.join(lines)
 
 
+PROMPT_RE = re.compile(r'^(.*?[\w.-]+@[\w.-]+[^$#\n]*[$#] ?)(.*)$')
+
+
+def redact_trace(text, blacklist):
+    """Hide blacklisted commands, and their output up to the next prompt, in a cleaned trace"""
+    out, hiding = [], False
+    for line in text.split('\n'):
+        m = PROMPT_RE.match(line)
+        if m:
+            hiding = blacklist.matches(m.group(2))
+            out.append(m.group(1) + '[blacklisted command hidden]' if hiding else line)
+        elif not hiding:
+            # Output that names a blacklisted tool is hidden too
+            out.append('[line hidden: blacklisted]' if blacklist.matches(line) else line)
+    return '\n'.join(out)
+
+
 def cmd_trace(args, sessions):
     s = pick_one(sessions, args)
     with open(s.trace_path, 'r', errors='replace', newline='') as f:
         text = f.read()
-    sys.stdout.write(text if args.raw else clean_trace(text))
+    if args.raw:
+        if s.blacklist.patterns:
+            print('acsle: --raw shows blacklisted commands too', file=sys.stderr)
+        sys.stdout.write(text)
+    else:
+        sys.stdout.write(redact_trace(clean_trace(text), s.blacklist))
 
 
 def export_rows(sessions):
@@ -302,6 +446,30 @@ def cmd_grep(args, sessions):
                                                  s.short_path(row['cwd']), row['command']))
     if not found:
         sys.exit(1)
+
+
+def cmd_blacklist(args, sessions):
+    bl = Blacklist(load_config()['BLACKLIST_FILE'])
+    if args.action != 'list' and not args.patterns:
+        sys.exit('acsle: give at least one pattern, e.g. acsle blacklist {} proptool'.format(args.action))
+    try:
+        if args.action == 'add':
+            for pattern in args.patterns:
+                bl.add(pattern)
+                print('added: ' + pattern)
+        elif args.action in ('rm', 'remove'):
+            for pattern in args.patterns:
+                bl.remove(pattern)
+                print('removed: ' + pattern)
+        else:
+            for err in bl.errors:
+                print('acsle: ignored ' + err, file=sys.stderr)
+            if not bl.patterns:
+                print('The blacklist is empty ({}).'.format(bl.path))
+            for pattern in bl.names:
+                print(pattern)
+    except ValueError as e:
+        sys.exit('acsle: ' + str(e))
 
 
 def parse_when(text, end=False):
@@ -379,6 +547,7 @@ class Browser:
         '  t                   set the To date',
         '  /                   filter commands (case-insensitive text)',
         '  d  w  m  a          today / last 7 days / last 30 days / all time',
+        '  x                   blacklist: commands that are never logged or shown',
         '  r                   reload sessions from disk',
         '  q                   quit',
         '',
@@ -387,9 +556,11 @@ class Browser:
         'as the To value includes that whole day.',
     ]
 
-    def __init__(self, load, from_text, to_text):
-        self.load = load                # callable returning a fresh list of Entry
-        self.entries = load()
+    def __init__(self, load, blacklist, from_text, to_text):
+        self.load = load                # callable returning a fresh list of Session
+        self.blacklist = blacklist
+        self.sessions = load()
+        self.entries = collect_entries(self.sessions)
         self.from_text, self.to_text = from_text, to_text
         self.start = parse_when(from_text)
         self.end = parse_when(to_text, end=True)
@@ -501,7 +672,7 @@ class Browser:
                     self.put(scr, y, max(0, w - len(more) - 2), more, curses.A_DIM)
 
         status = self.message or ('f from  t to  / filter  d w m a ranges  '
-                                  'Enter view  o output  ? help  q quit')
+                                  'Enter view  x blacklist  ? help  q quit')
         self.put(scr, h - 1, 0, ' ' * w, bar)
         self.put(scr, h - 1, 0, ' ' + status, bar)
         scr.refresh()
@@ -601,6 +772,106 @@ class Browser:
             lines += ['', '(output is capped at 500 characters; `acsle trace {}` has all of it)'.format(s.number)]
         self.pager(scr, lines, e.command)
 
+    def hidden_counts(self):
+        counts = dict.fromkeys(self.blacklist.names, 0)
+        for s in self.sessions:
+            for row in s.all_rows():
+                for pattern, match in self.blacklist.patterns:
+                    if match(row['command']):
+                        counts[pattern] += 1
+        return counts
+
+    def blacklist_screen(self, scr):
+        bl = self.blacklist
+        sel, top, msg = 0, 0, ''
+        counts = self.hidden_counts()
+        while True:
+            names = bl.names
+            sel = max(0, min(sel, len(names) - 1))
+            h, w = scr.getmaxyx()
+            list_h = max(1, h - 6)
+            top = max(0, min(top, sel, max(0, len(names) - list_h)))
+            if sel >= top + list_h:
+                top = sel - list_h + 1
+            scr.erase()
+            mode = '' if bl.writable else '   (read-only: run `sudo acsle tui` to edit)'
+            self.put(scr, 0, 0, ' ' * w, curses.A_REVERSE)
+            self.put(scr, 0, 0, ' Blacklist  ' + bl.path + mode, curses.A_REVERSE | curses.A_BOLD)
+            self.put(scr, 1, 1, 'Matching commands are not written to new CSVs and are hidden everywhere in acsle.', curses.A_DIM)
+            self.put(scr, 2, 1, '{:<50}  {}'.format('PATTERN', 'HIDES (in sessions you can see)'), curses.A_BOLD)
+            if not names:
+                self.put(scr, 4, 3, 'The blacklist is empty. Press a to add a command.')
+            for i, name in enumerate(names[top:top + list_h]):
+                n = counts.get(name, 0)
+                line = '{:<50}  {} command{}'.format(name, n, '' if n == 1 else 's')
+                attr = curses.A_REVERSE if top + i == sel else 0
+                if attr:
+                    self.put(scr, 3 + i, 0, ' ' * w, attr)
+                self.put(scr, 3 + i, 1, line, attr)
+            if bl.errors and not msg:
+                msg = 'Ignored: ' + '; '.join(bl.errors)
+            status = msg or ('a add  d delete  Up/Down move  ? pattern help  q back' if bl.writable
+                             else 'Up/Down move  ? pattern help  q back   (read-only)')
+            self.put(scr, h - 1, 0, ' ' * w, curses.A_REVERSE)
+            self.put(scr, h - 1, 0, ' ' + status, curses.A_REVERSE)
+            scr.refresh()
+
+            ch = scr.getch()
+            msg = ''
+            if ch in (ord('q'), 27, ord('x'), curses.KEY_LEFT, ord('h')):
+                break
+            elif ch in (curses.KEY_DOWN, ord('j')):
+                sel += 1
+            elif ch in (curses.KEY_UP, ord('k')):
+                sel -= 1
+            elif ch == ord('?'):
+                self.pager(scr, self.BLACKLIST_HELP, 'Blacklist patterns')
+            elif ch in (ord('a'), ord('d'), curses.KEY_DC) and not bl.writable:
+                msg = 'Read-only: {} needs root to change (run `sudo acsle tui`)'.format(bl.path)
+            elif ch == ord('a'):
+                text = self.prompt(scr, ' Add (word, words, wildcard or re:REGEX): ')
+                if text and text.strip():
+                    try:
+                        bl.add(text)
+                        counts = self.hidden_counts()
+                        sel = bl.names.index(text.strip())
+                        msg = 'Added {!r}: it now hides {} commands'.format(text.strip(), counts[text.strip()])
+                    except (ValueError, OSError) as e:
+                        msg = str(e)
+            elif ch in (ord('d'), curses.KEY_DC) and names:
+                name = names[sel]
+                answer = self.prompt(scr, ' Remove {!r}? Its commands become visible again [y/N]: '.format(name))
+                if answer and answer.strip().lower() in ('y', 'yes'):
+                    try:
+                        bl.remove(name)
+                        counts = self.hidden_counts()
+                        msg = 'Removed ' + repr(name)
+                    except (ValueError, OSError) as e:
+                        msg = str(e)
+        # The blacklist may have changed: rebuild the command list
+        self.entries = collect_entries(self.sessions)
+        self.refilter()
+
+    BLACKLIST_HELP = [
+        'One pattern per line in the blacklist file. A command matching any',
+        'pattern is not written to the CSV of a session being recorded, and',
+        'acsle hides it from every session, including older ones.',
+        '',
+        '  proptool          the word proptool anywhere in the command:',
+        '                    proptool -x, sudo proptool, ls | /opt/bin/proptool',
+        '  git push          the words "git push" next to each other',
+        '  prop*             wildcards within a word: propgen, prop-ctl',
+        '  /opt/vendor/run   a word with a / must be that exact path',
+        '  re:token=\\S+      a Python regular expression, searched anywhere',
+        '',
+        'Removing a pattern makes the commands it hid visible again, but only',
+        'in sessions whose CSV still has them: commands blacklisted while',
+        'their session was recorded were never written.',
+        '',
+        'The raw .trace files still contain everything; `acsle trace` hides',
+        'blacklisted commands, `acsle trace --raw` does not.',
+    ]
+
     def run(self, scr):
         curses.curs_set(0)
         curses.use_default_colors()
@@ -651,8 +922,12 @@ class Browser:
                 self.set_range('-30d', '')
             elif ch == ord('a'):
                 self.set_range('', '')
+            elif ch == ord('x'):
+                self.blacklist_screen(scr)
             elif ch == ord('r'):
-                self.entries = self.load()
+                self.blacklist.reload()
+                self.sessions = self.load()
+                self.entries = collect_entries(self.sessions)
                 self.refilter()
                 self.message = 'Reloaded: {} commands'.format(len(self.entries))
             elif ch == ord('?'):
@@ -670,8 +945,9 @@ def cmd_tui(args, sessions):
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         sys.exit('acsle: tui needs an interactive terminal')
     conf = load_config()
-    load = lambda: collect_entries(filter_sessions(discover(conf), args))
-    browser = Browser(load, args.from_, args.to)
+    blacklist = Blacklist(conf['BLACKLIST_FILE'])
+    load = lambda: filter_sessions(discover(conf, blacklist), args)
+    browser = Browser(load, blacklist, args.from_, args.to)
     os.environ.setdefault('ESCDELAY', '25')   # Esc cancels a prompt without a 1s lag
     curses.wrapper(browser.run)
 
@@ -719,6 +995,12 @@ def main():
     p.add_argument('-i', '--ignore-case', action='store_true')
     p.add_argument('-o', '--output', action='store_true', help='also search command output')
     p.set_defaults(func=cmd_grep)
+
+    p = sub.add_parser('blacklist', help='list, add or remove commands that are never logged or shown')
+    p.add_argument('action', nargs='?', choices=['list', 'add', 'rm', 'remove'], default='list')
+    p.add_argument('patterns', nargs='*', metavar='PATTERN',
+                   help='word(s), wildcard or re:REGEX; quote patterns with spaces')
+    p.set_defaults(func=cmd_blacklist)
 
     p = sub.add_parser('tui', help='interactive browser: pick a time range, scroll through its commands')
     add_filters(p, session=True)

@@ -29,6 +29,7 @@
 
 
 import csv
+import fnmatch
 import string
 import sys
 import os
@@ -650,6 +651,60 @@ def process_files_from_queue():
         files_list_queue.task_done()
 
 
+
+# ---- Command blacklist (/etc/acsle/blacklist.conf) ----
+# Keep blacklist_matcher() in sync with the copy in the `acsle` CLI.
+BLACKLIST_TOKEN_RE = re.compile(r"[^\s|;&()`<>]+")
+
+def blacklist_matcher(pattern):
+    """Return a function telling whether a command line matches one blacklist pattern.
+
+    re:REGEX searches the whole command. Anything else is a run of words that
+    must appear, in order, as whole words of the command; shell wildcards work
+    within a word, and a word without a / also matches a path ending in it.
+    """
+    if pattern.startswith('re:'):
+        rx = re.compile(pattern[3:])
+        return lambda cmd: rx.search(cmd) is not None
+    want = pattern.split()
+    if not want:
+        raise ValueError('empty pattern')
+
+    def word_ok(p, tok):
+        return fnmatch.fnmatchcase(tok, p) or ('/' not in p and fnmatch.fnmatchcase(tok.rsplit('/', 1)[-1], p))
+
+    def match(cmd):
+        toks = [t.strip('\'"') for t in BLACKLIST_TOKEN_RE.findall(cmd)]
+        n = len(want)
+        return any(all(word_ok(p, t) for p, t in zip(want, toks[i:i + n]))
+                   for i in range(len(toks) - n + 1))
+    return match
+
+blacklist_path = '/etc/acsle/blacklist.conf'
+_blacklist_cache = {'mtime': None, 'matchers': []}
+
+def command_blacklisted(cmd):
+    """Reloads the file when it changes, so new patterns apply to running sessions"""
+    try:
+        mtime = os.path.getmtime(blacklist_path)
+    except OSError:
+        return False
+    if mtime != _blacklist_cache['mtime']:
+        matchers = []
+        try:
+            with open(blacklist_path, errors='replace') as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith('#'):
+                        try:
+                            matchers.append(blacklist_matcher(line))
+                        except (re.error, ValueError):
+                            pass
+        except OSError:
+            return False
+        _blacklist_cache.update(mtime=mtime, matchers=matchers)
+    return any(m(cmd) for m in _blacklist_cache['matchers'])
+
 # Column names, written as the first row of every new CSV. Readers skip this row.
 CSV_HEADER = ['id', 'node', 'timestamp', 'cwd', 'command', 'output', 'prompt']
 
@@ -663,7 +718,8 @@ def write_csv_header():
     csvfile.close()
 
 def write_to_csv(line):
-    
+    if command_blacklisted(line['cmd']):
+        return
     csvfile = open(csv_output_file,'a', newline='')
     csvwriter = csv.writer(csvfile, delimiter=',', quotechar='%', quoting=csv.QUOTE_MINIMAL)
     csvwriter.writerow([line['id'],line['node_name'],line['timestamp'],line['cwd'], line['cmd'], line['output'], line['prompt']])
@@ -716,6 +772,8 @@ if __name__ == "__main__":
     ttylog = sys.argv[1]
     #The output CSV file path is stored in 'csv_output_file'
     csv_output_file = sys.argv[2]
+    if len(sys.argv) > 3 and sys.argv[3]:
+        blacklist_path = sys.argv[3]
     write_csv_header()
         # if not os.path.isfile(ttylog):
         #     logging.critical("there's a problem with ttylog! aborting.")
