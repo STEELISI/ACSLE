@@ -142,6 +142,7 @@ acsle show 3          # commands and output of session 3
 acsle trace 3         # terminal replay of session 3
 acsle grep nmap       # search commands across sessions
 acsle export -o x.csv # merge sessions into one CSV (or --format json)
+acsle tui             # browse commands between two dates, interactively
 ```
 
 See **[COMMANDS.md](COMMANDS.md)** for every option, examples, recipes and common mistakes.

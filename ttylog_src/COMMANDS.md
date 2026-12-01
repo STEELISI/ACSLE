@@ -9,6 +9,7 @@ acsle show N      commands and output of session N
 acsle trace N     terminal replay of session N
 acsle grep PAT    search commands across sessions
 acsle export      merge sessions into one CSV / JSON file
+acsle tui         interactive browser: pick a time range, scroll its commands
 ```
 
 Run `acsle <command> -h` to see the options for any command.
@@ -135,6 +136,42 @@ Columns: `user, host, session, id, node, timestamp, time, cwd, command, output, 
 
 > Note: `-o` means **output file** for `export`, but **search output too** for
 > `grep`.
+
+## `acsle tui`
+
+A full-screen browser that runs in the terminal. Set a From and To date,
+then scroll through every command run in that range, across all the
+sessions you can see, oldest first. The output of the selected command
+shows in the bottom pane.
+
+```sh
+acsle tui                                     # everything, cursor on the newest command
+acsle tui --from 2026-09-14 --to 2026-09-20   # one week (the To day is included in full)
+acsle tui --from '2026-09-14 10:00' --to '2026-09-14 12:30'
+acsle tui --from -2d                          # the last two days
+sudo acsle tui -a --from today                # every user, today
+```
+
+| Key | Action |
+|---|---|
+| `f` / `t` | Edit the From / To date |
+| `d` `w` `m` `a` | Today / last 7 days / last 30 days / all time |
+| `/` | Filter commands by text (case-insensitive, empty clears it) |
+| Up/Down, `j`/`k` | Move one command |
+| PgUp/PgDn, Space/`b` | Move one page |
+| Home/End, `g`/`G` | First / last command |
+| Enter | Full output of the selected command |
+| `o` | Show or hide the output pane |
+| `r` | Reload sessions from disk (for a session that is still running) |
+| `?` / `q` | Help / quit |
+
+Dates can be `YYYY-MM-DD`, `YYYY-MM-DD HH:MM[:SS]`, `today`, `yesterday`,
+`now`, or an offset such as `-30m`, `-6h`, `-2d`, `-1w`. An empty date
+means no limit. In a prompt, Esc cancels and Ctrl-U clears the line.
+
+`tui` takes the same `-u`, `-a`, `--host` and `-s` filters as the other
+commands. It uses Python's built-in `curses` module and needs an
+interactive terminal, so it can't be piped.
 
 ## Recipes
 
