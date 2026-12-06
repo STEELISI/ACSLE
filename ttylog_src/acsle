@@ -514,6 +514,32 @@ def printable(text):
     return CONTROL_RE.sub('', ANSI_RE.sub('', text.replace('\t', '    ')))
 
 
+SESSION_TOKEN_RE = re.compile(r'(?:([^\s:,]+):)?(\d+)(?:-(\d+))?$')
+
+
+def parse_sessions(text):
+    """Parse a session filter such as "3", "3, 5", "3-7" or "alice:3".
+
+    Returns a list of (user or None, first, last), or [] for "all sessions".
+    """
+    specs = []
+    for token in re.split(r'[,\s]+', text.strip()):
+        if not token:
+            continue
+        m = SESSION_TOKEN_RE.match(token)
+        if not m:
+            raise ValueError('bad session {!r}: use N, N-M, user:N, separated by commas'.format(token))
+        first = int(m.group(2))
+        last = int(m.group(3)) if m.group(3) else first
+        specs.append((m.group(1), min(first, last), max(first, last)))
+    return specs
+
+
+def session_matches(session, specs):
+    return not specs or any((user is None or user == session.user) and first <= session.number <= last
+                            for user, first, last in specs)
+
+
 class Entry:
     """One command, flattened out of its session for the TUI"""
     __slots__ = ('ts', 'session', 'cwd', 'command', 'output')
@@ -548,6 +574,8 @@ class Browser:
         '',
         '  f                   set the From date',
         '  t                   set the To date',
+        '  s                   only some sessions: 3, 3 5, 3-7, alice:3 (Tab completes)',
+        '  S                   only the session of the selected command (S again: all)',
         '  /                   filter commands (case-insensitive text)',
         '  d  w  m  a          today / last 7 days / last 30 days / all time',
         '  x                   blacklist: commands that are never logged or shown',
@@ -564,7 +592,7 @@ class Browser:
         'as the To value includes that whole day.',
     ]
 
-    def __init__(self, load, blacklist, from_text, to_text):
+    def __init__(self, load, blacklist, from_text, to_text, session_text=''):
         self.load = load                # callable returning a fresh list of Session
         self.blacklist = blacklist
         self.sessions = load()
@@ -573,6 +601,8 @@ class Browser:
         self.start = parse_when(from_text)
         self.end = parse_when(to_text, end=True)
         self.filter = ''
+        self.session_text = session_text
+        self.session_specs = parse_sessions(session_text)
         self.show_output = True
         self.sel = 0
         self.top = 0
@@ -587,13 +617,44 @@ class Browser:
         self.view = [e for e in self.entries
                      if (self.start is None or e.ts >= self.start)
                      and (self.end is None or e.ts <= self.end)
-                     and (not needle or needle in e.command.lower())]
+                     and (not needle or needle in e.command.lower())
+                     and session_matches(e.session, self.session_specs)]
         if current in self.view:
             self.sel = self.view.index(current)
         elif keep_last or not self.view:
             self.sel = max(0, len(self.view) - 1)   # newest command is the most useful start
         else:
             self.sel = min(self.sel, len(self.view) - 1)
+
+    def set_sessions(self, text):
+        try:
+            specs = parse_sessions(text)
+        except ValueError as e:
+            self.message = str(e)
+            return
+        self.session_text, self.session_specs = text.strip(), specs
+        self.refilter(keep_last=True)
+        self.message = '{} commands in {}'.format(
+            len(self.view), 'session ' + self.session_text if specs else 'all sessions')
+
+    def session_candidates(self, text):
+        """Completions for the session prompt; completes the last comma-separated item"""
+        cut = max(text.rfind(','), text.rfind(' ')) + 1
+        head, last = text[:cut], text[cut:]
+        if head and not head.endswith(' '):
+            head += ' '
+        users = {e.session.user for e in self.entries}
+        firsts = collections.OrderedDict()
+        counts = collections.Counter()
+        for e in self.entries:                      # entries are in time order
+            firsts.setdefault(e.session, e.ts)
+            counts[e.session] += 1
+        cands = []
+        for sess, ts in firsts.items():
+            name = str(sess.number) if len(users) == 1 else '{}:{}'.format(sess.user, sess.number)
+            if name.startswith(last) or str(sess.number).startswith(last):
+                cands.append((head + name, '{}, {}'.format(fmt_time(ts)[:16], counts[sess])))
+        return cands
 
     def set_range(self, from_text, to_text):
         try:
@@ -712,6 +773,8 @@ class Browser:
         bar = curses.A_REVERSE
 
         rng = ' From: {}   To: {}'.format(self.from_text or 'any', self.to_text or 'any')
+        if self.session_text:
+            rng += '   Session: ' + self.session_text
         if self.filter:
             rng += '   Filter: ' + self.filter
         count = '{} cmds '.format(len(self.view))
@@ -731,7 +794,7 @@ class Browser:
         self.top = max(0, min(self.top, max(0, len(self.view) - list_h)))
 
         if not self.view:
-            self.put(scr, 4, 2, 'No commands in this time range.' if self.entries else
+            self.put(scr, 4, 2, 'No commands match the dates, session and filter.' if self.entries else
                      'No recorded commands found. (Other users need --all or sudo.)', curses.A_BOLD)
         for i, e in enumerate(self.view[self.top:self.top + list_h]):
             idx = self.top + i
@@ -759,7 +822,8 @@ class Browser:
         if self.message:
             self.draw_message(scr, h - 1, w, self.message)
         else:
-            self.draw_keys(scr, h - 1, w, [('f', 'from'), ('t', 'to'), ('/', 'filter'), ('Enter', 'view'),
+            self.draw_keys(scr, h - 1, w, [('f', 'from'), ('t', 'to'), ('s', 'session'), ('/', 'filter'),
+                                           ('Enter', 'view'),
                                            ('d w m a', 'ranges'), ('x', 'blacklist'), ('?', 'help'),
                                            ('q', 'quit')])
         scr.refresh()
@@ -1089,6 +1153,19 @@ class Browser:
                                    self.date_candidates)
                 if text is not None:
                     self.set_range(self.from_text, text)
+            elif ch == ord('s'):
+                text = self.prompt(scr, ' Session (Tab completes; 3, 3-7, user:3; empty = all): ',
+                                   self.session_text, self.session_candidates)
+                if text is not None:
+                    self.set_sessions(text)
+            elif ch == ord('S'):
+                if self.session_specs:
+                    self.set_sessions('')               # S again goes back to all sessions
+                elif self.view:
+                    sess = self.view[self.sel].session
+                    users = {e.session.user for e in self.entries}
+                    self.set_sessions(str(sess.number) if len(users) == 1
+                                      else '{}:{}'.format(sess.user, sess.number))
             elif ch == ord('/'):
                 text = self.prompt(scr, ' Filter: ', self.filter)
                 if text is not None:
@@ -1124,10 +1201,12 @@ def cmd_tui(args, sessions):
             sys.exit('acsle: ' + str(e))
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         sys.exit('acsle: tui needs an interactive terminal')
+    session_text = '' if args.session is None else str(args.session)
+    args.session = None             # a TUI filter you can change, not a fixed one
     conf = load_config()
     blacklist = Blacklist(conf['BLACKLIST_FILE'])
     load = lambda: filter_sessions(discover(conf, blacklist), args)
-    browser = Browser(load, blacklist, args.from_, args.to)
+    browser = Browser(load, blacklist, args.from_, args.to, session_text)
     os.environ.setdefault('ESCDELAY', '25')   # Esc cancels a prompt without a 1s lag
     curses.wrapper(browser.run)
 

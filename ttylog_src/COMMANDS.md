@@ -152,12 +152,21 @@ acsle tui --from 2026-09-14 --to 2026-09-20   # one week (the To day is included
 acsle tui --from '2026-09-14 10:00' --to '2026-09-14 12:30'
 acsle tui --from -2d                          # the last two days
 sudo acsle tui -a --from today                # every user, today
+acsle tui -s 3                                # start on session 3 (change it with s)
 ```
+
+The dates, the session filter and the text filter all apply together. For
+example, From `2026-09-14`, session `3-5` and filter `dig` shows the `dig`
+commands from sessions 3 to 5 run on or after September 14. In the session
+prompt, Tab lists your sessions with their start time and command count,
+and completes the last one you are typing, so `3, ` then Tab offers the next.
 
 | Key | Action |
 |---|---|
 | `f` / `t` | Edit the From / To date |
 | `d` `w` `m` `a` | Today / last 7 days / last 30 days / all time |
+| `s` | Show only some sessions: `3`, `3, 5`, `3-7`, `alice:3` (Tab completes; empty = all) |
+| `S` | Show only the session of the selected command; press again for all sessions |
 | `/` | Filter commands by text (case-insensitive, empty clears it) |
 | Up/Down, `j`/`k` | Move one command |
 | PgUp/PgDn, Space/`b` | Move one page |
