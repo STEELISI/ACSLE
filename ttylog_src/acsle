@@ -9,6 +9,7 @@ writes is the command blacklist (`acsle blacklist add/rm`, or `acsle tui`).
 """
 
 import argparse
+import collections
 import csv
 import datetime
 import fnmatch
@@ -477,7 +478,7 @@ def parse_when(text, end=False):
 
     Accepts YYYY-MM-DD [HH:MM[:SS]], today, yesterday, now, and relative
     offsets such as -30m, -6h, -2d, -1w. A plain date used as the end of a
-    range means the end of that day.
+    range means the end of that day, and HH:MM the end of that minute.
     """
     text = text.strip().lower()
     if text in ('', 'any', 'all', '*'):
@@ -499,6 +500,8 @@ def parse_when(text, end=False):
             continue
         if fmt == '%Y-%m-%d' and end:
             t = datetime.datetime.combine(t.date(), datetime.time.max)
+        elif fmt == '%Y-%m-%d %H:%M' and end:
+            t = t.replace(second=59, microsecond=999999)   # include the whole minute
         return t.timestamp()
     raise ValueError('bad date {!r}: use YYYY-MM-DD [HH:MM], today, yesterday, now or -2d'.format(text))
 
@@ -550,6 +553,11 @@ class Browser:
         '  x                   blacklist: commands that are never logged or shown',
         '  r                   reload sessions from disk',
         '  q                   quit',
+        '',
+        'In the From/To prompt, Tab completes a date from the days that have',
+        'commands (Shift-Tab goes back); after a date and a space it completes',
+        'the times of that day. Typing replaces the old value; press an arrow',
+        'or Backspace first to edit it instead.',
         '',
         'Dates: YYYY-MM-DD, YYYY-MM-DD HH:MM, today, yesterday, now,',
         '-30m, -6h, -2d, -1w. Leave empty for no limit. A plain date',
@@ -614,11 +622,88 @@ class Browser:
             pass
 
     def layout(self, h):
-        """Rows: header, column titles, list..., [divider, output...], status"""
-        body = h - 3
+        """Rows: header, column titles, separator, list..., [divider, output...], status"""
+        body = h - 4
         out_h = max(3, body // 3) if self.show_output and body >= 8 else 0
         list_h = body - (out_h + 1 if out_h else 0)
         return max(1, list_h), out_h
+
+    def setup_colors(self):
+        """Column colors follow flight_log.py; plain bold/reverse without color support"""
+        self.attrs = collections.defaultdict(int, key=curses.A_REVERSE | curses.A_BOLD, msg=curses.A_BOLD)
+        if not curses.has_colors():
+            return
+        try:
+            curses.use_default_colors()
+            bg = -1                                  # keep the terminal's own background
+        except curses.error:
+            bg = curses.COLOR_BLACK
+        pairs = [('num', curses.COLOR_RED), ('time', curses.COLOR_MAGENTA), ('user', curses.COLOR_CYAN),
+                 ('dir', curses.COLOR_YELLOW), ('cmd', curses.COLOR_GREEN), ('msg', curses.COLOR_YELLOW)]
+        for i, (name, fg) in enumerate(pairs, 1):
+            curses.init_pair(i, fg, bg)
+            self.attrs[name] = curses.color_pair(i) | curses.A_BOLD
+        curses.init_pair(len(pairs) + 1, curses.COLOR_BLACK, curses.COLOR_CYAN)
+        self.attrs['key'] = curses.color_pair(len(pairs) + 1) | curses.A_BOLD
+
+    def draw_keys(self, scr, y, w, keys, right='', pinned=2):
+        """Status row: each key as a colored chip followed by a bold label.
+
+        When the row is too narrow, keys are dropped from the middle so the
+        last `pinned` ones (help, quit/back) always stay visible.
+        """
+        self.put(scr, y, 0, ' ' * w)
+        size = lambda ks: sum(len(k) + len(l) + 5 for k, l in ks)
+        keys = list(keys)
+        while len(keys) > pinned and size(keys) > w - len(right) - 2:
+            del keys[-pinned - 1]
+        x = 1
+        for key, label in keys:
+            chip = ' {} '.format(key)
+            if x + len(chip) + 1 + len(label) > w - len(right) - 1:
+                break
+            self.put(scr, y, x, chip, self.attrs['key'])
+            self.put(scr, y, x + len(chip) + 1, label, curses.A_BOLD)
+            x += len(chip) + len(label) + 3
+        if right:
+            self.put(scr, y, max(x, w - len(right) - 1), right, curses.A_BOLD)
+
+    def draw_message(self, scr, y, w, msg):
+        self.put(scr, y, 0, ' ' * w)
+        self.put(scr, y, 1, msg, self.attrs['msg'])
+
+    @staticmethod
+    def fit(text, width):
+        return text.ljust(width) if len(text) <= width else text[:max(0, width - 1)] + '…'
+
+    def table_columns(self, w):
+        """[(title, width, color)] filling the screen width; COMMAND takes what is left"""
+        if getattr(self, '_who_for', None) is not self.view:
+            self._who_w = max([len('USER:SESS')] + [len(self.who(e)) for e in self.view])
+            self._who_for = self.view
+        self.short_time = w < 100          # drop the year when space is tight
+        cols = [('#', max(3, len(str(len(self.view)))), 'num'),
+                ('TIME', 14 if self.short_time else 19, 'time'), ('USER:SESS', min(20, self._who_w), 'user')]
+        # every cell is drawn as " value ||", after a leading "||"
+        left = w - 1 - 2 - sum(width + 4 for _, width, _ in cols) - 8
+        dir_w = max(8, min(30, left // 3))
+        cols += [('DIRECTORY', dir_w, 'dir'), ('COMMAND', max(10, left - dir_w), 'cmd')]
+        return cols
+
+    @staticmethod
+    def who(e):
+        return '{}:{}'.format(e.session.user, e.session.number)
+
+    def draw_row(self, scr, y, cols, values, base=0, colored=True):
+        x = 0
+        self.put(scr, y, x, '||', base | curses.A_BOLD)
+        x += 2
+        for (_, width, color), value in zip(cols, values):
+            attr = base | (self.attrs[color] if colored else curses.A_BOLD)
+            self.put(scr, y, x, ' ' + self.fit(value, width) + ' ', attr)
+            x += width + 2
+            self.put(scr, y, x, '||', base | curses.A_BOLD)
+            x += 2
 
     def draw(self, scr):
         scr.erase()
@@ -633,9 +718,11 @@ class Browser:
         self.put(scr, 0, 0, ' ' * w, bar)
         self.put(scr, 0, 0, ' ACSLE' + rng, bar | curses.A_BOLD)
         if len(rng) + 6 + len(count) < w:
-            self.put(scr, 0, w - len(count), count, bar)
+            self.put(scr, 0, w - len(count), count, bar | curses.A_BOLD)
 
-        self.put(scr, 1, 0, '{:<19}  {:<14}  {}'.format('TIME', 'USER:SESSION', 'DIRECTORY $ COMMAND'), curses.A_BOLD)
+        cols = self.table_columns(w)
+        self.draw_row(scr, 1, cols, [title for title, _, _ in cols], colored=False)
+        self.put(scr, 2, 0, '||' + ''.join('=' * (width + 2) + '||' for _, width, _ in cols), curses.A_BOLD)
 
         if self.sel < self.top:
             self.top = self.sel
@@ -644,24 +731,22 @@ class Browser:
         self.top = max(0, min(self.top, max(0, len(self.view) - list_h)))
 
         if not self.view:
-            self.put(scr, 3, 2, 'No commands in this time range.' if self.entries else
-                     'No recorded commands found. (Other users need --all or sudo.)')
+            self.put(scr, 4, 2, 'No commands in this time range.' if self.entries else
+                     'No recorded commands found. (Other users need --all or sudo.)', curses.A_BOLD)
         for i, e in enumerate(self.view[self.top:self.top + list_h]):
             idx = self.top + i
-            who = '{}:{}'.format(e.session.user, e.session.number)
-            line = '{}  {:<14}  {}$ {}'.format(fmt_time(e.ts), who[:14], e.cwd, e.command)
-            attr = curses.A_REVERSE if idx == self.sel else 0
-            if attr:
-                self.put(scr, 2 + i, 0, ' ' * w, attr)
-            self.put(scr, 2 + i, 0, line, attr)
+            when = fmt_time(e.ts)[5:] if self.short_time else fmt_time(e.ts)
+            values = [str(idx + 1), when, self.who(e), e.cwd, e.command]
+            self.draw_row(scr, 3 + i, cols, values, curses.A_REVERSE if idx == self.sel else 0)
 
         if out_h:
-            y = 2 + list_h
+            y = 3 + list_h
             e = self.view[self.sel] if self.view else None
             title = ' output '
             if e:
-                title = ' output: {}@{} session {} '.format(e.session.user, e.session.short_host, e.session.number)
-            self.put(scr, y, 0, '─' * w, curses.A_DIM)
+                title = ' output of #{}: {}@{} session {} '.format(
+                    self.sel + 1, e.session.user, e.session.short_host, e.session.number)
+            self.put(scr, y, 0, '─' * w)
             self.put(scr, y, 2, title, curses.A_BOLD)
             if e:
                 lines = e.output or ['(no output)']
@@ -669,28 +754,43 @@ class Browser:
                     self.put(scr, y + 1 + j, 1, text)
                 if len(lines) > out_h:
                     more = ' +{} more lines, Enter to view '.format(len(lines) - out_h)
-                    self.put(scr, y, max(0, w - len(more) - 2), more, curses.A_DIM)
+                    self.put(scr, y, max(0, w - len(more) - 2), more, curses.A_BOLD)
 
-        status = self.message or ('f from  t to  / filter  d w m a ranges  '
-                                  'Enter view  x blacklist  ? help  q quit')
-        self.put(scr, h - 1, 0, ' ' * w, bar)
-        self.put(scr, h - 1, 0, ' ' + status, bar)
+        if self.message:
+            self.draw_message(scr, h - 1, w, self.message)
+        else:
+            self.draw_keys(scr, h - 1, w, [('f', 'from'), ('t', 'to'), ('/', 'filter'), ('Enter', 'view'),
+                                           ('d w m a', 'ranges'), ('x', 'blacklist'), ('?', 'help'),
+                                           ('q', 'quit')])
         scr.refresh()
 
     # ---------- input ----------
 
-    def prompt(self, scr, label, initial=''):
-        """Single-line editor on the status row. Returns the text, or None on Esc"""
+    def prompt(self, scr, label, initial='', complete=None):
+        """Single-line editor on the status row. Returns the text, or None on Esc.
+
+        A prefilled value is replaced by the first character typed; press an
+        arrow key or Backspace first to edit it instead. With `complete`
+        (text -> [(value, note)]), matches are listed above the prompt and
+        Tab / Shift-Tab fill them in.
+        """
         buf, pos = list(initial), len(initial)
+        fresh = bool(initial)       # untouched prefill: typing replaces it
+        cycle = None                # [candidates, index] while Tab is cycling
         curses.curs_set(1)
         try:
             while True:
                 h, w = scr.getmaxyx()
                 text = ''.join(buf)
+                if complete and h > 3:
+                    cands, current = (cycle[0], cycle[1]) if cycle else (complete(text), None)
+                    self.draw_candidates(scr, h - 2, w, cands, current)
                 room = max(1, w - len(label) - 2)
                 shift = max(0, pos - room + 1)
                 self.put(scr, h - 1, 0, ' ' * w, curses.A_REVERSE)
-                self.put(scr, h - 1, 0, label + text[shift:shift + room], curses.A_REVERSE)
+                self.put(scr, h - 1, 0, label, curses.A_REVERSE)
+                self.put(scr, h - 1, len(label), text[shift:shift + room],
+                         curses.A_REVERSE | (curses.A_UNDERLINE if fresh else 0))
                 try:
                     scr.move(h - 1, min(w - 2, len(label) + pos - shift))
                 except curses.error:
@@ -700,10 +800,37 @@ class Browser:
                     ch = scr.get_wch()
                 except curses.error:
                     continue
+
+                if ch in ('\t', curses.KEY_BTAB) and complete:
+                    step = -1 if ch == curses.KEY_BTAB else 1
+                    fresh = False
+                    if cycle:
+                        cycle[1] = (cycle[1] + step) % len(cycle[0])
+                        value = cycle[0][cycle[1]][0]
+                    else:
+                        cands = complete(text)
+                        values = [v for v, _ in cands]
+                        prefix = os.path.commonprefix(values) if values else text
+                        if len(values) == 1:
+                            value = values[0]
+                        elif len(prefix) > len(text):
+                            value = prefix                  # fill what all matches share
+                        elif values:
+                            cycle = [cands, 0 if step == 1 else len(cands) - 1]
+                            value = values[cycle[1]]
+                        else:
+                            value = text
+                    buf, pos = list(value), len(value)
+                    continue
+                cycle = None
+
                 if ch in ('\n', '\r', curses.KEY_ENTER):
                     return ''.join(buf)
                 if ch == '\x1b' or ch == '\x07':        # Esc, Ctrl-G
                     return None
+                if isinstance(ch, str) and ch.isprintable() and fresh:
+                    buf, pos = [], 0
+                fresh = False
                 if ch in (curses.KEY_BACKSPACE, '\x7f', '\x08'):
                     if pos:
                         del buf[pos - 1]
@@ -727,6 +854,55 @@ class Browser:
         finally:
             curses.curs_set(0)
 
+    def draw_candidates(self, scr, y, w, cands, current):
+        """One row of completions; the window follows the highlighted one"""
+        self.put(scr, y, 0, ' ' * w)
+        if not cands:
+            self.put(scr, y, 1, 'no recorded commands match', curses.A_BOLD)
+            return
+        labels = [v + (' ({})'.format(n) if n else '') for v, n in cands]
+        first = 0
+        if current is not None:
+            # scroll so the highlighted candidate is on screen
+            width = 1
+            first = current
+            while first > 0 and width + len(labels[first - 1]) + 2 < w // 2:
+                first -= 1
+                width += len(labels[first]) + 2
+        x = 1
+        if first:
+            self.put(scr, y, x, '< ', curses.A_BOLD)
+            x += 2
+        for i in range(first, len(labels)):
+            rest = len(labels) - i
+            more = '  +{} more (Tab)'.format(rest) if rest else ''
+            if x + len(labels[i]) + len(more) + 2 > w and i != first:
+                self.put(scr, y, x, more.strip(), curses.A_BOLD)
+                return
+            self.put(scr, y, x, labels[i], curses.A_REVERSE if i == current else curses.A_BOLD)
+            x += len(labels[i]) + 2
+
+    def date_candidates(self, text):
+        """Completions for a From/To date, from the days and times that have commands"""
+        if getattr(self, '_days_for', None) is not self.entries:
+            self._days = collections.OrderedDict()
+            self._times = collections.defaultdict(collections.Counter)
+            for e in self.entries:
+                day, hm = fmt_time(e.ts)[:10], fmt_time(e.ts)[11:16]
+                self._days[day] = self._days.get(day, 0) + 1
+                self._times[day][hm] += 1
+            self._days_for = self.entries
+        m = re.match(r'(\d{4}-\d{2}-\d{2}) +(.*)$', text)
+        if m:
+            day, part = m.group(1), m.group(2).strip()
+            return [('{} {}'.format(day, hm), n) for hm, n in sorted(self._times.get(day, {}).items())
+                    if hm.startswith(part)]
+        cands = [(day, n) for day, n in self._days.items() if day.startswith(text.strip())]
+        low = text.strip().lower()
+        if low:
+            cands += [(word, None) for word in ('today', 'yesterday', 'now') if word.startswith(low)]
+        return cands
+
     def pager(self, scr, lines, title):
         top = 0
         while True:
@@ -743,8 +919,8 @@ class Browser:
             for i, line in enumerate(wrapped[top:top + page]):
                 self.put(scr, 1 + i, 0, line)
             pos = '{}-{} of {}'.format(top + 1, min(top + page, len(wrapped)), len(wrapped))
-            self.put(scr, h - 1, 0, ' ' * w, curses.A_REVERSE)
-            self.put(scr, h - 1, 0, ' Up/Down PgUp/PgDn g/G scroll   q back   ' + pos, curses.A_REVERSE)
+            self.draw_keys(scr, h - 1, w, [('Up/Down', 'scroll'), ('PgUp/PgDn', 'page'),
+                                           ('g G', 'top / end'), ('q', 'back')], right=pos)
             scr.refresh()
             ch = scr.getch()
             if ch in (ord('q'), 27, ord('\n'), curses.KEY_ENTER, curses.KEY_LEFT, ord('h')):
@@ -797,7 +973,7 @@ class Browser:
             mode = '' if bl.writable else '   (read-only: run `sudo acsle tui` to edit)'
             self.put(scr, 0, 0, ' ' * w, curses.A_REVERSE)
             self.put(scr, 0, 0, ' Blacklist  ' + bl.path + mode, curses.A_REVERSE | curses.A_BOLD)
-            self.put(scr, 1, 1, 'Matching commands are not written to new CSVs and are hidden everywhere in acsle.', curses.A_DIM)
+            self.put(scr, 1, 1, 'Matching commands are not written to new CSVs and are hidden everywhere in acsle.')
             self.put(scr, 2, 1, '{:<50}  {}'.format('PATTERN', 'HIDES (in sessions you can see)'), curses.A_BOLD)
             if not names:
                 self.put(scr, 4, 3, 'The blacklist is empty. Press a to add a command.')
@@ -810,10 +986,12 @@ class Browser:
                 self.put(scr, 3 + i, 1, line, attr)
             if bl.errors and not msg:
                 msg = 'Ignored: ' + '; '.join(bl.errors)
-            status = msg or ('a add  d delete  Up/Down move  ? pattern help  q back' if bl.writable
-                             else 'Up/Down move  ? pattern help  q back   (read-only)')
-            self.put(scr, h - 1, 0, ' ' * w, curses.A_REVERSE)
-            self.put(scr, h - 1, 0, ' ' + status, curses.A_REVERSE)
+            if msg:
+                self.draw_message(scr, h - 1, w, msg)
+            else:
+                keys = [('a', 'add'), ('d', 'delete')] if bl.writable else []
+                keys += [('Up/Down', 'move'), ('?', 'pattern help'), ('q', 'back')]
+                self.draw_keys(scr, h - 1, w, keys, right='' if bl.writable else 'read-only')
             scr.refresh()
 
             ch = scr.getch()
@@ -874,7 +1052,7 @@ class Browser:
 
     def run(self, scr):
         curses.curs_set(0)
-        curses.use_default_colors()
+        self.setup_colors()
         scr.keypad(True)
         while True:
             self.draw(scr)
@@ -902,11 +1080,13 @@ class Browser:
             elif ch == ord('o'):
                 self.show_output = not self.show_output
             elif ch == ord('f'):
-                text = self.prompt(scr, ' From (YYYY-MM-DD [HH:MM], -2d, empty = any): ', self.from_text)
+                text = self.prompt(scr, ' From (Tab completes, -2d, empty = any): ', self.from_text,
+                                   self.date_candidates)
                 if text is not None:
                     self.set_range(text, self.to_text)
             elif ch == ord('t'):
-                text = self.prompt(scr, ' To (YYYY-MM-DD [HH:MM], now, empty = any): ', self.to_text)
+                text = self.prompt(scr, ' To (Tab completes, now, empty = any): ', self.to_text,
+                                   self.date_candidates)
                 if text is not None:
                     self.set_range(self.from_text, text)
             elif ch == ord('/'):

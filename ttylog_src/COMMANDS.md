@@ -170,7 +170,26 @@ sudo acsle tui -a --from today                # every user, today
 
 Dates can be `YYYY-MM-DD`, `YYYY-MM-DD HH:MM[:SS]`, `today`, `yesterday`,
 `now`, or an offset such as `-30m`, `-6h`, `-2d`, `-1w`. An empty date
-means no limit. In a prompt, Esc cancels and Ctrl-U clears the line.
+means no limit. As the To value, a plain date includes that whole day and
+`HH:MM` includes that whole minute.
+
+You don't have to type a full date. The From/To prompt lists the days that
+have recorded commands, with how many each has, and Tab completes them:
+
+| In the From/To prompt | Does |
+|---|---|
+| Type `2026-09` | Narrows the list to September |
+| Tab | Fills in the date if only one matches, or the part all matches share; press again to cycle through them |
+| Shift-Tab | Cycles backwards |
+| Space after a date, then Tab | Completes the times of commands on that day |
+| `t`, `y`, `n` then Tab | `today`, `yesterday`, `now` |
+| Typing straight away | Replaces the old value (shown underlined); press an arrow or Backspace first to edit it instead |
+| Enter / Esc | Apply / cancel |
+
+The text size comes from your terminal, not from `acsle`: zoom in with
+Ctrl+Shift+`=` (most Linux terminals; Ctrl+`-` / Ctrl+`0` to shrink or reset),
+Cmd+`=` on macOS, or Ctrl+scroll wheel. Columns shrink to fit; if COMMAND
+gets too narrow, Enter shows the full command and output.
 
 `tui` takes the same `-u`, `-a`, `--host` and `-s` filters as the other
 commands. It uses Python's built-in `curses` module and needs an
