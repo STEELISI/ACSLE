@@ -62,7 +62,14 @@ jobs:
 
       - name: Checksums
         working-directory: dist
-        run: sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+        # GitHub turns "~" in asset names into ".", so rename first and the
+        # names in SHA256SUMS match what people download. Only the file names
+        # change; the version inside each package (e.g. 0.1.0~rc1) stays.
+        run: |
+          for f in *~*; do
+            [ -e "$f" ] && mv -- "$f" "$(printf '%s' "$f" | tr '~' '.')"
+          done
+          sha256sum -- * > SHA256SUMS && cat SHA256SUMS
 
       - name: Create GitHub Release
         run: |
