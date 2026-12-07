@@ -4,12 +4,15 @@
 
 Reads the traces in TRACE_DIR (ttylog.<host>.<user>.<N>.trace) and the
 per-command CSVs in CSV_DIR (analyze.<user>.<N>.csv), with both directories
-taken from /etc/acsle/acsle.conf. Never modifies anything.
+taken from /etc/acsle/acsle.conf. Never modifies the logs; the only file it
+writes is the command blacklist (`acsle blacklist add/rm`, or `acsle tui`).
 """
 
 import argparse
+import collections
 import csv
 import datetime
+import fnmatch
 import glob
 import json
 import os
@@ -17,11 +20,18 @@ import pwd
 import re
 import signal
 import sys
+import tempfile
+
+try:
+    import curses
+except ImportError:   # only `acsle tui` needs it
+    curses = None
 
 CONF_PATH = os.environ.get('ACSLE_CONF', '/etc/acsle/acsle.conf')
 DEFAULTS = {
     'TRACE_DIR': '/var/log/ttylog',
     'CSV_DIR': '/var/log/analyze_cont',
+    'BLACKLIST_FILE': '/etc/acsle/blacklist.conf',
 }
 
 # Column order written by write_to_csv() in analyze_continuous.py. New CSVs
@@ -50,6 +60,109 @@ def load_config():
     return conf
 
 
+# Keep blacklist_matcher() in sync with the copy in analyze_continuous.py,
+# which applies the same patterns while a session is recorded.
+BLACKLIST_TOKEN_RE = re.compile(r"[^\s|;&()`<>]+")
+
+
+def blacklist_matcher(pattern):
+    """Return a function telling whether a command line matches one blacklist pattern.
+
+    re:REGEX searches the whole command. Anything else is a run of words that
+    must appear, in order, as whole words of the command; shell wildcards work
+    within a word, and a word without a / also matches a path ending in it.
+    """
+    if pattern.startswith('re:'):
+        rx = re.compile(pattern[3:])
+        return lambda cmd: rx.search(cmd) is not None
+    want = pattern.split()
+    if not want:
+        raise ValueError('empty pattern')
+
+    def word_ok(p, tok):
+        return fnmatch.fnmatchcase(tok, p) or ('/' not in p and fnmatch.fnmatchcase(tok.rsplit('/', 1)[-1], p))
+
+    def match(cmd):
+        toks = [t.strip('\'"') for t in BLACKLIST_TOKEN_RE.findall(cmd)]
+        n = len(want)
+        return any(all(word_ok(p, t) for p, t in zip(want, toks[i:i + n]))
+                   for i in range(len(toks) - n + 1))
+    return match
+
+
+class Blacklist:
+    """The patterns in BLACKLIST_FILE. Saving keeps the file's comments."""
+
+    def __init__(self, path):
+        self.path = path
+        self.version = 0
+        self.reload()
+
+    def reload(self):
+        self.lines, self.patterns, self.errors = [], [], []
+        try:
+            with open(self.path, errors='replace') as f:
+                self.lines = f.read().splitlines()
+        except FileNotFoundError:
+            pass
+        except PermissionError:
+            self.errors.append('{}: permission denied'.format(self.path))
+        for line in self.lines:
+            pattern = line.strip()
+            if not pattern or pattern.startswith('#'):
+                continue
+            try:
+                self.patterns.append((pattern, blacklist_matcher(pattern)))
+            except (re.error, ValueError) as e:
+                self.errors.append('{}: {}'.format(pattern, e))
+        self.version += 1
+
+    def matches(self, cmd):
+        return any(m(cmd) for _, m in self.patterns)
+
+    @property
+    def names(self):
+        return [p for p, _ in self.patterns]
+
+    @property
+    def writable(self):
+        return os.access(os.path.dirname(os.path.abspath(self.path)), os.W_OK)
+
+    def add(self, pattern):
+        pattern = pattern.strip()
+        if not pattern or pattern.startswith('#'):
+            raise ValueError('empty pattern')
+        try:
+            blacklist_matcher(pattern)
+        except re.error as e:
+            raise ValueError('bad regular expression: {}'.format(e))
+        if pattern in self.names:
+            raise ValueError('{!r} is already in the blacklist'.format(pattern))
+        self._save(self.lines + [pattern])
+
+    def remove(self, pattern):
+        pattern = pattern.strip()
+        if pattern not in self.names:
+            raise ValueError('{!r} is not in the blacklist'.format(pattern))
+        self._save([l for l in self.lines if l.strip() != pattern])
+
+    def _save(self, lines):
+        if not self.writable:
+            raise PermissionError(13, 'permission denied', self.path)
+        # Write a temp file and rename it, so a reader never sees half a file
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(self.path)), prefix='.blacklist.')
+        try:
+            with os.fdopen(fd, 'w') as f:
+                f.write('\n'.join(lines) + '\n')
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, self.path)
+        except BaseException:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+            raise
+        self.reload()
+
+
 class Session:
     def __init__(self, trace_path, host, user, number):
         self.trace_path = trace_path
@@ -57,7 +170,9 @@ class Session:
         self.user = user
         self.number = number
         self.csv_path = None
+        self.blacklist = None
         self._rows = None
+        self._visible = (None, None)
         self._head = None
         self._tail = None
 
@@ -103,6 +218,16 @@ class Session:
         return int(os.path.getmtime(self.trace_path))
 
     def rows(self):
+        """Commands of this session, minus the blacklisted ones"""
+        if self.blacklist is None or not self.blacklist.patterns:
+            return self.all_rows()
+        version, rows = self._visible
+        if version != self.blacklist.version:
+            rows = [r for r in self.all_rows() if not self.blacklist.matches(r['command'])]
+            self._visible = (self.blacklist.version, rows)
+        return rows
+
+    def all_rows(self):
         if self._rows is None:
             self._rows = []
             if self.csv_path:
@@ -124,7 +249,9 @@ class Session:
         return path
 
 
-def discover(conf):
+def discover(conf, blacklist=None):
+    if blacklist is None:
+        blacklist = Blacklist(conf['BLACKLIST_FILE'])
     sessions = []
     for path in glob.glob(os.path.join(conf['TRACE_DIR'], 'ttylog.*.trace')):
         name = os.path.basename(path)[len('ttylog.'):-len('.trace')]
@@ -132,6 +259,7 @@ def discover(conf):
         if len(parts) != 3 or not parts[2].isdigit():
             continue
         s = Session(path, parts[0], parts[1], int(parts[2]))
+        s.blacklist = blacklist
         csv_path = os.path.join(conf['CSV_DIR'], 'analyze.{}.{}.csv'.format(s.user, s.number))
         if os.path.exists(csv_path):
             s.csv_path = csv_path
@@ -249,11 +377,33 @@ def clean_trace(text):
     return '\n'.join(lines)
 
 
+PROMPT_RE = re.compile(r'^(.*?[\w.-]+@[\w.-]+[^$#\n]*[$#] ?)(.*)$')
+
+
+def redact_trace(text, blacklist):
+    """Hide blacklisted commands, and their output up to the next prompt, in a cleaned trace"""
+    out, hiding = [], False
+    for line in text.split('\n'):
+        m = PROMPT_RE.match(line)
+        if m:
+            hiding = blacklist.matches(m.group(2))
+            out.append(m.group(1) + '[blacklisted command hidden]' if hiding else line)
+        elif not hiding:
+            # Output that names a blacklisted tool is hidden too
+            out.append('[line hidden: blacklisted]' if blacklist.matches(line) else line)
+    return '\n'.join(out)
+
+
 def cmd_trace(args, sessions):
     s = pick_one(sessions, args)
     with open(s.trace_path, 'r', errors='replace', newline='') as f:
         text = f.read()
-    sys.stdout.write(text if args.raw else clean_trace(text))
+    if args.raw:
+        if s.blacklist.patterns:
+            print('acsle: --raw shows blacklisted commands too', file=sys.stderr)
+        sys.stdout.write(text)
+    else:
+        sys.stdout.write(redact_trace(clean_trace(text), s.blacklist))
 
 
 def export_rows(sessions):
@@ -299,6 +449,768 @@ def cmd_grep(args, sessions):
         sys.exit(1)
 
 
+def cmd_blacklist(args, sessions):
+    bl = Blacklist(load_config()['BLACKLIST_FILE'])
+    if args.action != 'list' and not args.patterns:
+        sys.exit('acsle: give at least one pattern, e.g. acsle blacklist {} proptool'.format(args.action))
+    try:
+        if args.action == 'add':
+            for pattern in args.patterns:
+                bl.add(pattern)
+                print('added: ' + pattern)
+        elif args.action in ('rm', 'remove'):
+            for pattern in args.patterns:
+                bl.remove(pattern)
+                print('removed: ' + pattern)
+        else:
+            for err in bl.errors:
+                print('acsle: ignored ' + err, file=sys.stderr)
+            if not bl.patterns:
+                print('The blacklist is empty ({}).'.format(bl.path))
+            for pattern in bl.names:
+                print(pattern)
+    except ValueError as e:
+        sys.exit('acsle: ' + str(e))
+
+
+def parse_when(text, end=False):
+    """Turn a user-typed date into epoch seconds, or None for "no limit".
+
+    Accepts YYYY-MM-DD [HH:MM[:SS]], today, yesterday, now, and relative
+    offsets such as -30m, -6h, -2d, -1w. A plain date used as the end of a
+    range means the end of that day, and HH:MM the end of that minute.
+    """
+    text = text.strip().lower()
+    if text in ('', 'any', 'all', '*'):
+        return None
+    now = datetime.datetime.now()
+    if text == 'now':
+        return now.timestamp()
+    if text in ('today', 'yesterday'):
+        day = now.date() - datetime.timedelta(days=1 if text == 'yesterday' else 0)
+        return datetime.datetime.combine(day, datetime.time.max if end else datetime.time.min).timestamp()
+    m = re.fullmatch(r'-(\d+)\s*([mhdw])', text)
+    if m:
+        unit = {'m': 'minutes', 'h': 'hours', 'd': 'days', 'w': 'weeks'}[m.group(2)]
+        return (now - datetime.timedelta(**{unit: int(m.group(1))})).timestamp()
+    for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%d'):
+        try:
+            t = datetime.datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+        if fmt == '%Y-%m-%d' and end:
+            t = datetime.datetime.combine(t.date(), datetime.time.max)
+        elif fmt == '%Y-%m-%d %H:%M' and end:
+            t = t.replace(second=59, microsecond=999999)   # include the whole minute
+        return t.timestamp()
+    raise ValueError('bad date {!r}: use YYYY-MM-DD [HH:MM], today, yesterday, now or -2d'.format(text))
+
+
+CONTROL_RE = re.compile(r'[\x00-\x08\x0b-\x1f\x7f]')
+
+
+def printable(text):
+    """Strip escapes and control characters so they can't garble the screen"""
+    return CONTROL_RE.sub('', ANSI_RE.sub('', text.replace('\t', '    ')))
+
+
+SESSION_TOKEN_RE = re.compile(r'(?:([^\s:,]+):)?(\d+)(?:-(\d+))?$')
+
+
+def parse_sessions(text):
+    """Parse a session filter such as "3", "3, 5", "3-7" or "alice:3".
+
+    Returns a list of (user or None, first, last), or [] for "all sessions".
+    """
+    specs = []
+    for token in re.split(r'[,\s]+', text.strip()):
+        if not token:
+            continue
+        m = SESSION_TOKEN_RE.match(token)
+        if not m:
+            raise ValueError('bad session {!r}: use N, N-M, user:N, separated by commas'.format(token))
+        first = int(m.group(2))
+        last = int(m.group(3)) if m.group(3) else first
+        specs.append((m.group(1), min(first, last), max(first, last)))
+    return specs
+
+
+def session_matches(session, specs):
+    return not specs or any((user is None or user == session.user) and first <= session.number <= last
+                            for user, first, last in specs)
+
+
+class Entry:
+    """One command, flattened out of its session for the TUI"""
+    __slots__ = ('ts', 'session', 'cwd', 'command', 'output')
+
+    def __init__(self, ts, session, row):
+        self.ts = ts
+        self.session = session
+        self.cwd = session.short_path(row['cwd'])
+        self.command = printable(row['command'])
+        self.output = printable(row['output']).splitlines()
+
+
+def collect_entries(sessions):
+    entries = []
+    for s in sessions:
+        for row in s.rows():
+            if row['timestamp'].isdigit():
+                entries.append(Entry(int(row['timestamp']), s, row))
+    entries.sort(key=lambda e: e.ts)
+    return entries
+
+
+class Browser:
+    HELP = [
+        'acsle tui: browse commands by time',
+        '',
+        '  Up/Down, j/k        move one command',
+        '  PgUp/PgDn, Space    move one page',
+        '  Home/End, g/G       first / last command',
+        '  Enter               full output of the selected command',
+        '  o                   show / hide the output pane',
+        '',
+        '  f                   set the From date',
+        '  t                   set the To date',
+        '  s                   only some sessions: 3, 3 5, 3-7, alice:3 (Tab completes)',
+        '  S                   only the session of the selected command (S again: all)',
+        '  /                   filter commands (case-insensitive text)',
+        '  d  w  m  a          today / last 7 days / last 30 days / all time',
+        '  x                   blacklist: commands that are never logged or shown',
+        '  r                   reload sessions from disk',
+        '  q                   quit',
+        '',
+        'In the From/To prompt, Tab completes a date from the days that have',
+        'commands (Shift-Tab goes back); after a date and a space it completes',
+        'the times of that day. Typing replaces the old value; press an arrow',
+        'or Backspace first to edit it instead.',
+        '',
+        'Dates: YYYY-MM-DD, YYYY-MM-DD HH:MM, today, yesterday, now,',
+        '-30m, -6h, -2d, -1w. Leave empty for no limit. A plain date',
+        'as the To value includes that whole day.',
+    ]
+
+    def __init__(self, load, blacklist, from_text, to_text, session_text=''):
+        self.load = load                # callable returning a fresh list of Session
+        self.blacklist = blacklist
+        self.sessions = load()
+        self.entries = collect_entries(self.sessions)
+        self.from_text, self.to_text = from_text, to_text
+        self.start = parse_when(from_text)
+        self.end = parse_when(to_text, end=True)
+        self.filter = ''
+        self.session_text = session_text
+        self.session_specs = parse_sessions(session_text)
+        self.show_output = True
+        self.sel = 0
+        self.top = 0
+        self.message = ''
+        self.refilter(keep_last=True)
+
+    # ---------- data ----------
+
+    def refilter(self, keep_last=False):
+        current = self.view[self.sel] if getattr(self, 'view', None) and not keep_last else None
+        needle = self.filter.lower()
+        self.view = [e for e in self.entries
+                     if (self.start is None or e.ts >= self.start)
+                     and (self.end is None or e.ts <= self.end)
+                     and (not needle or needle in e.command.lower())
+                     and session_matches(e.session, self.session_specs)]
+        if current in self.view:
+            self.sel = self.view.index(current)
+        elif keep_last or not self.view:
+            self.sel = max(0, len(self.view) - 1)   # newest command is the most useful start
+        else:
+            self.sel = min(self.sel, len(self.view) - 1)
+
+    def set_sessions(self, text):
+        try:
+            specs = parse_sessions(text)
+        except ValueError as e:
+            self.message = str(e)
+            return
+        self.session_text, self.session_specs = text.strip(), specs
+        self.refilter(keep_last=True)
+        self.message = '{} commands in {}'.format(
+            len(self.view), 'session ' + self.session_text if specs else 'all sessions')
+
+    def session_candidates(self, text):
+        """Completions for the session prompt; completes the last comma-separated item"""
+        cut = max(text.rfind(','), text.rfind(' ')) + 1
+        head, last = text[:cut], text[cut:]
+        if head and not head.endswith(' '):
+            head += ' '
+        users = {e.session.user for e in self.entries}
+        firsts = collections.OrderedDict()
+        counts = collections.Counter()
+        for e in self.entries:                      # entries are in time order
+            firsts.setdefault(e.session, e.ts)
+            counts[e.session] += 1
+        cands = []
+        for sess, ts in firsts.items():
+            name = str(sess.number) if len(users) == 1 else '{}:{}'.format(sess.user, sess.number)
+            if name.startswith(last) or str(sess.number).startswith(last):
+                cands.append((head + name, '{}, {}'.format(fmt_time(ts)[:16], counts[sess])))
+        return cands
+
+    def set_range(self, from_text, to_text):
+        try:
+            start = parse_when(from_text)
+            end = parse_when(to_text, end=True)
+        except ValueError as e:
+            self.message = str(e)
+            return
+        if start is not None and end is not None and start > end:
+            self.message = 'From is after To'
+            return
+        self.from_text, self.to_text, self.start, self.end = from_text, to_text, start, end
+        self.refilter(keep_last=True)
+        self.message = '{} commands in range'.format(len(self.view))
+
+    # ---------- drawing ----------
+
+    @staticmethod
+    def put(win, y, x, text, attr=0):
+        h, w = win.getmaxyx()
+        if y < 0 or y >= h or x >= w:
+            return
+        try:
+            win.addnstr(y, x, text, w - x - (1 if y == h - 1 else 0), attr)
+        except curses.error:
+            pass
+
+    def layout(self, h):
+        """Rows: header, column titles, separator, list..., [divider, output...], status"""
+        body = h - 4
+        out_h = max(3, body // 3) if self.show_output and body >= 8 else 0
+        list_h = body - (out_h + 1 if out_h else 0)
+        return max(1, list_h), out_h
+
+    def setup_colors(self):
+        """Column colors follow flight_log.py; plain bold/reverse without color support"""
+        self.attrs = collections.defaultdict(int, key=curses.A_REVERSE | curses.A_BOLD, msg=curses.A_BOLD)
+        if not curses.has_colors():
+            return
+        try:
+            curses.use_default_colors()
+            bg = -1                                  # keep the terminal's own background
+        except curses.error:
+            bg = curses.COLOR_BLACK
+        pairs = [('num', curses.COLOR_RED), ('time', curses.COLOR_MAGENTA), ('user', curses.COLOR_CYAN),
+                 ('dir', curses.COLOR_YELLOW), ('cmd', curses.COLOR_GREEN), ('msg', curses.COLOR_YELLOW)]
+        for i, (name, fg) in enumerate(pairs, 1):
+            curses.init_pair(i, fg, bg)
+            self.attrs[name] = curses.color_pair(i) | curses.A_BOLD
+        curses.init_pair(len(pairs) + 1, curses.COLOR_BLACK, curses.COLOR_CYAN)
+        self.attrs['key'] = curses.color_pair(len(pairs) + 1) | curses.A_BOLD
+
+    def draw_keys(self, scr, y, w, keys, right='', pinned=2):
+        """Status row: each key as a colored chip followed by a bold label.
+
+        When the row is too narrow, keys are dropped from the middle so the
+        last `pinned` ones (help, quit/back) always stay visible.
+        """
+        self.put(scr, y, 0, ' ' * w)
+        size = lambda ks: sum(len(k) + len(l) + 5 for k, l in ks)
+        keys = list(keys)
+        while len(keys) > pinned and size(keys) > w - len(right) - 2:
+            del keys[-pinned - 1]
+        x = 1
+        for key, label in keys:
+            chip = ' {} '.format(key)
+            if x + len(chip) + 1 + len(label) > w - len(right) - 1:
+                break
+            self.put(scr, y, x, chip, self.attrs['key'])
+            self.put(scr, y, x + len(chip) + 1, label, curses.A_BOLD)
+            x += len(chip) + len(label) + 3
+        if right:
+            self.put(scr, y, max(x, w - len(right) - 1), right, curses.A_BOLD)
+
+    def draw_message(self, scr, y, w, msg):
+        self.put(scr, y, 0, ' ' * w)
+        self.put(scr, y, 1, msg, self.attrs['msg'])
+
+    @staticmethod
+    def fit(text, width):
+        return text.ljust(width) if len(text) <= width else text[:max(0, width - 1)] + '…'
+
+    def table_columns(self, w):
+        """[(title, width, color)] filling the screen width; COMMAND takes what is left"""
+        if getattr(self, '_who_for', None) is not self.view:
+            self._who_w = max([len('USER:SESS')] + [len(self.who(e)) for e in self.view])
+            self._who_for = self.view
+        self.short_time = w < 100          # drop the year when space is tight
+        cols = [('#', max(3, len(str(len(self.view)))), 'num'),
+                ('TIME', 14 if self.short_time else 19, 'time'), ('USER:SESS', min(20, self._who_w), 'user')]
+        # every cell is drawn as " value ||", after a leading "||"
+        left = w - 1 - 2 - sum(width + 4 for _, width, _ in cols) - 8
+        dir_w = max(8, min(30, left // 3))
+        cols += [('DIRECTORY', dir_w, 'dir'), ('COMMAND', max(10, left - dir_w), 'cmd')]
+        return cols
+
+    @staticmethod
+    def who(e):
+        return '{}:{}'.format(e.session.user, e.session.number)
+
+    def draw_row(self, scr, y, cols, values, base=0, colored=True):
+        x = 0
+        self.put(scr, y, x, '||', base | curses.A_BOLD)
+        x += 2
+        for (_, width, color), value in zip(cols, values):
+            attr = base | (self.attrs[color] if colored else curses.A_BOLD)
+            self.put(scr, y, x, ' ' + self.fit(value, width) + ' ', attr)
+            x += width + 2
+            self.put(scr, y, x, '||', base | curses.A_BOLD)
+            x += 2
+
+    def draw(self, scr):
+        scr.erase()
+        h, w = scr.getmaxyx()
+        list_h, out_h = self.layout(h)
+        bar = curses.A_REVERSE
+
+        rng = ' From: {}   To: {}'.format(self.from_text or 'any', self.to_text or 'any')
+        if self.session_text:
+            rng += '   Session: ' + self.session_text
+        if self.filter:
+            rng += '   Filter: ' + self.filter
+        count = '{} cmds '.format(len(self.view))
+        self.put(scr, 0, 0, ' ' * w, bar)
+        self.put(scr, 0, 0, ' ACSLE' + rng, bar | curses.A_BOLD)
+        if len(rng) + 6 + len(count) < w:
+            self.put(scr, 0, w - len(count), count, bar | curses.A_BOLD)
+
+        cols = self.table_columns(w)
+        self.draw_row(scr, 1, cols, [title for title, _, _ in cols], colored=False)
+        self.put(scr, 2, 0, '||' + ''.join('=' * (width + 2) + '||' for _, width, _ in cols), curses.A_BOLD)
+
+        if self.sel < self.top:
+            self.top = self.sel
+        elif self.sel >= self.top + list_h:
+            self.top = self.sel - list_h + 1
+        self.top = max(0, min(self.top, max(0, len(self.view) - list_h)))
+
+        if not self.view:
+            self.put(scr, 4, 2, 'No commands match the dates, session and filter.' if self.entries else
+                     'No recorded commands found. (Other users need --all or sudo.)', curses.A_BOLD)
+        for i, e in enumerate(self.view[self.top:self.top + list_h]):
+            idx = self.top + i
+            when = fmt_time(e.ts)[5:] if self.short_time else fmt_time(e.ts)
+            values = [str(idx + 1), when, self.who(e), e.cwd, e.command]
+            self.draw_row(scr, 3 + i, cols, values, curses.A_REVERSE if idx == self.sel else 0)
+
+        if out_h:
+            y = 3 + list_h
+            e = self.view[self.sel] if self.view else None
+            title = ' output '
+            if e:
+                title = ' output of #{}: {}@{} session {} '.format(
+                    self.sel + 1, e.session.user, e.session.short_host, e.session.number)
+            self.put(scr, y, 0, '─' * w)
+            self.put(scr, y, 2, title, curses.A_BOLD)
+            if e:
+                lines = e.output or ['(no output)']
+                for j, text in enumerate(lines[:out_h]):
+                    self.put(scr, y + 1 + j, 1, text)
+                if len(lines) > out_h:
+                    more = ' +{} more lines, Enter to view '.format(len(lines) - out_h)
+                    self.put(scr, y, max(0, w - len(more) - 2), more, curses.A_BOLD)
+
+        if self.message:
+            self.draw_message(scr, h - 1, w, self.message)
+        else:
+            self.draw_keys(scr, h - 1, w, [('f', 'from'), ('t', 'to'), ('s', 'session'), ('/', 'filter'),
+                                           ('Enter', 'view'),
+                                           ('d w m a', 'ranges'), ('x', 'blacklist'), ('?', 'help'),
+                                           ('q', 'quit')])
+        scr.refresh()
+
+    # ---------- input ----------
+
+    def prompt(self, scr, label, initial='', complete=None):
+        """Single-line editor on the status row. Returns the text, or None on Esc.
+
+        A prefilled value is replaced by the first character typed; press an
+        arrow key or Backspace first to edit it instead. With `complete`
+        (text -> [(value, note)]), matches are listed above the prompt and
+        Tab / Shift-Tab fill them in.
+        """
+        buf, pos = list(initial), len(initial)
+        fresh = bool(initial)       # untouched prefill: typing replaces it
+        cycle = None                # [candidates, index] while Tab is cycling
+        curses.curs_set(1)
+        try:
+            while True:
+                h, w = scr.getmaxyx()
+                text = ''.join(buf)
+                if complete and h > 3:
+                    cands, current = (cycle[0], cycle[1]) if cycle else (complete(text), None)
+                    self.draw_candidates(scr, h - 2, w, cands, current)
+                room = max(1, w - len(label) - 2)
+                shift = max(0, pos - room + 1)
+                self.put(scr, h - 1, 0, ' ' * w, curses.A_REVERSE)
+                self.put(scr, h - 1, 0, label, curses.A_REVERSE)
+                self.put(scr, h - 1, len(label), text[shift:shift + room],
+                         curses.A_REVERSE | (curses.A_UNDERLINE if fresh else 0))
+                try:
+                    scr.move(h - 1, min(w - 2, len(label) + pos - shift))
+                except curses.error:
+                    pass
+                scr.refresh()
+                try:
+                    ch = scr.get_wch()
+                except curses.error:
+                    continue
+
+                if ch in ('\t', curses.KEY_BTAB) and complete:
+                    step = -1 if ch == curses.KEY_BTAB else 1
+                    fresh = False
+                    if cycle:
+                        cycle[1] = (cycle[1] + step) % len(cycle[0])
+                        value = cycle[0][cycle[1]][0]
+                    else:
+                        cands = complete(text)
+                        values = [v for v, _ in cands]
+                        prefix = os.path.commonprefix(values) if values else text
+                        if len(values) == 1:
+                            value = values[0]
+                        elif len(prefix) > len(text):
+                            value = prefix                  # fill what all matches share
+                        elif values:
+                            cycle = [cands, 0 if step == 1 else len(cands) - 1]
+                            value = values[cycle[1]]
+                        else:
+                            value = text
+                    buf, pos = list(value), len(value)
+                    continue
+                cycle = None
+
+                if ch in ('\n', '\r', curses.KEY_ENTER):
+                    return ''.join(buf)
+                if ch == '\x1b' or ch == '\x07':        # Esc, Ctrl-G
+                    return None
+                if isinstance(ch, str) and ch.isprintable() and fresh:
+                    buf, pos = [], 0
+                fresh = False
+                if ch in (curses.KEY_BACKSPACE, '\x7f', '\x08'):
+                    if pos:
+                        del buf[pos - 1]
+                        pos -= 1
+                elif ch == curses.KEY_DC:
+                    if pos < len(buf):
+                        del buf[pos]
+                elif ch == curses.KEY_LEFT:
+                    pos = max(0, pos - 1)
+                elif ch == curses.KEY_RIGHT:
+                    pos = min(len(buf), pos + 1)
+                elif ch in (curses.KEY_HOME, '\x01'):
+                    pos = 0
+                elif ch in (curses.KEY_END, '\x05'):
+                    pos = len(buf)
+                elif ch == '\x15':                       # Ctrl-U
+                    buf, pos = [], 0
+                elif isinstance(ch, str) and ch.isprintable():
+                    buf.insert(pos, ch)
+                    pos += 1
+        finally:
+            curses.curs_set(0)
+
+    def draw_candidates(self, scr, y, w, cands, current):
+        """One row of completions; the window follows the highlighted one"""
+        self.put(scr, y, 0, ' ' * w)
+        if not cands:
+            self.put(scr, y, 1, 'no recorded commands match', curses.A_BOLD)
+            return
+        labels = [v + (' ({})'.format(n) if n else '') for v, n in cands]
+        first = 0
+        if current is not None:
+            # scroll so the highlighted candidate is on screen
+            width = 1
+            first = current
+            while first > 0 and width + len(labels[first - 1]) + 2 < w // 2:
+                first -= 1
+                width += len(labels[first]) + 2
+        x = 1
+        if first:
+            self.put(scr, y, x, '< ', curses.A_BOLD)
+            x += 2
+        for i in range(first, len(labels)):
+            rest = len(labels) - i
+            more = '  +{} more (Tab)'.format(rest) if rest else ''
+            if x + len(labels[i]) + len(more) + 2 > w and i != first:
+                self.put(scr, y, x, more.strip(), curses.A_BOLD)
+                return
+            self.put(scr, y, x, labels[i], curses.A_REVERSE if i == current else curses.A_BOLD)
+            x += len(labels[i]) + 2
+
+    def date_candidates(self, text):
+        """Completions for a From/To date, from the days and times that have commands"""
+        if getattr(self, '_days_for', None) is not self.entries:
+            self._days = collections.OrderedDict()
+            self._times = collections.defaultdict(collections.Counter)
+            for e in self.entries:
+                day, hm = fmt_time(e.ts)[:10], fmt_time(e.ts)[11:16]
+                self._days[day] = self._days.get(day, 0) + 1
+                self._times[day][hm] += 1
+            self._days_for = self.entries
+        m = re.match(r'(\d{4}-\d{2}-\d{2}) +(.*)$', text)
+        if m:
+            day, part = m.group(1), m.group(2).strip()
+            return [('{} {}'.format(day, hm), n) for hm, n in sorted(self._times.get(day, {}).items())
+                    if hm.startswith(part)]
+        cands = [(day, n) for day, n in self._days.items() if day.startswith(text.strip())]
+        low = text.strip().lower()
+        if low:
+            cands += [(word, None) for word in ('today', 'yesterday', 'now') if word.startswith(low)]
+        return cands
+
+    def pager(self, scr, lines, title):
+        top = 0
+        while True:
+            h, w = scr.getmaxyx()
+            page = max(1, h - 2)
+            cols = max(1, w - 1)
+            wrapped = []
+            for line in lines:
+                wrapped.extend([line[i:i + cols] for i in range(0, len(line), cols)] or [''])
+            top = max(0, min(top, len(wrapped) - page))
+            scr.erase()
+            self.put(scr, 0, 0, ' ' * w, curses.A_REVERSE)
+            self.put(scr, 0, 0, ' ' + title, curses.A_REVERSE | curses.A_BOLD)
+            for i, line in enumerate(wrapped[top:top + page]):
+                self.put(scr, 1 + i, 0, line)
+            pos = '{}-{} of {}'.format(top + 1, min(top + page, len(wrapped)), len(wrapped))
+            self.draw_keys(scr, h - 1, w, [('Up/Down', 'scroll'), ('PgUp/PgDn', 'page'),
+                                           ('g G', 'top / end'), ('q', 'back')], right=pos)
+            scr.refresh()
+            ch = scr.getch()
+            if ch in (ord('q'), 27, ord('\n'), curses.KEY_ENTER, curses.KEY_LEFT, ord('h')):
+                return
+            top += {curses.KEY_DOWN: 1, ord('j'): 1, curses.KEY_UP: -1, ord('k'): -1,
+                    curses.KEY_NPAGE: page, ord(' '): page, curses.KEY_PPAGE: -page, ord('b'): -page,
+                    }.get(ch, 0)
+            if ch in (ord('g'), curses.KEY_HOME):
+                top = 0
+            elif ch in (ord('G'), curses.KEY_END):
+                top = len(wrapped)
+
+    def view_selected(self, scr):
+        if not self.view:
+            return
+        e = self.view[self.sel]
+        s = e.session
+        lines = ['Time:      ' + fmt_time(e.ts),
+                 'Session:   {} of {}@{}'.format(s.number, s.user, s.host),
+                 'Directory: ' + e.cwd,
+                 'Command:   ' + e.command,
+                 '']
+        lines += e.output or ['(no output)']
+        if len(e.output) and len('\n'.join(e.output)) >= 499:
+            lines += ['', '(output is capped at 500 characters; `acsle trace {}` has all of it)'.format(s.number)]
+        self.pager(scr, lines, e.command)
+
+    def hidden_counts(self):
+        counts = dict.fromkeys(self.blacklist.names, 0)
+        for s in self.sessions:
+            for row in s.all_rows():
+                for pattern, match in self.blacklist.patterns:
+                    if match(row['command']):
+                        counts[pattern] += 1
+        return counts
+
+    def blacklist_screen(self, scr):
+        bl = self.blacklist
+        sel, top, msg = 0, 0, ''
+        counts = self.hidden_counts()
+        while True:
+            names = bl.names
+            sel = max(0, min(sel, len(names) - 1))
+            h, w = scr.getmaxyx()
+            list_h = max(1, h - 6)
+            top = max(0, min(top, sel, max(0, len(names) - list_h)))
+            if sel >= top + list_h:
+                top = sel - list_h + 1
+            scr.erase()
+            mode = '' if bl.writable else '   (read-only: run `sudo acsle tui` to edit)'
+            self.put(scr, 0, 0, ' ' * w, curses.A_REVERSE)
+            self.put(scr, 0, 0, ' Blacklist  ' + bl.path + mode, curses.A_REVERSE | curses.A_BOLD)
+            self.put(scr, 1, 1, 'Matching commands are not written to new CSVs and are hidden everywhere in acsle.')
+            self.put(scr, 2, 1, '{:<50}  {}'.format('PATTERN', 'HIDES (in sessions you can see)'), curses.A_BOLD)
+            if not names:
+                self.put(scr, 4, 3, 'The blacklist is empty. Press a to add a command.')
+            for i, name in enumerate(names[top:top + list_h]):
+                n = counts.get(name, 0)
+                line = '{:<50}  {} command{}'.format(name, n, '' if n == 1 else 's')
+                attr = curses.A_REVERSE if top + i == sel else 0
+                if attr:
+                    self.put(scr, 3 + i, 0, ' ' * w, attr)
+                self.put(scr, 3 + i, 1, line, attr)
+            if bl.errors and not msg:
+                msg = 'Ignored: ' + '; '.join(bl.errors)
+            if msg:
+                self.draw_message(scr, h - 1, w, msg)
+            else:
+                keys = [('a', 'add'), ('d', 'delete')] if bl.writable else []
+                keys += [('Up/Down', 'move'), ('?', 'pattern help'), ('q', 'back')]
+                self.draw_keys(scr, h - 1, w, keys, right='' if bl.writable else 'read-only')
+            scr.refresh()
+
+            ch = scr.getch()
+            msg = ''
+            if ch in (ord('q'), 27, ord('x'), curses.KEY_LEFT, ord('h')):
+                break
+            elif ch in (curses.KEY_DOWN, ord('j')):
+                sel += 1
+            elif ch in (curses.KEY_UP, ord('k')):
+                sel -= 1
+            elif ch == ord('?'):
+                self.pager(scr, self.BLACKLIST_HELP, 'Blacklist patterns')
+            elif ch in (ord('a'), ord('d'), curses.KEY_DC) and not bl.writable:
+                msg = 'Read-only: {} needs root to change (run `sudo acsle tui`)'.format(bl.path)
+            elif ch == ord('a'):
+                text = self.prompt(scr, ' Add (word, words, wildcard or re:REGEX): ')
+                if text and text.strip():
+                    try:
+                        bl.add(text)
+                        counts = self.hidden_counts()
+                        sel = bl.names.index(text.strip())
+                        msg = 'Added {!r}: it now hides {} commands'.format(text.strip(), counts[text.strip()])
+                    except (ValueError, OSError) as e:
+                        msg = str(e)
+            elif ch in (ord('d'), curses.KEY_DC) and names:
+                name = names[sel]
+                answer = self.prompt(scr, ' Remove {!r}? Its commands become visible again [y/N]: '.format(name))
+                if answer and answer.strip().lower() in ('y', 'yes'):
+                    try:
+                        bl.remove(name)
+                        counts = self.hidden_counts()
+                        msg = 'Removed ' + repr(name)
+                    except (ValueError, OSError) as e:
+                        msg = str(e)
+        # The blacklist may have changed: rebuild the command list
+        self.entries = collect_entries(self.sessions)
+        self.refilter()
+
+    BLACKLIST_HELP = [
+        'One pattern per line in the blacklist file. A command matching any',
+        'pattern is not written to the CSV of a session being recorded, and',
+        'acsle hides it from every session, including older ones.',
+        '',
+        '  proptool          the word proptool anywhere in the command:',
+        '                    proptool -x, sudo proptool, ls | /opt/bin/proptool',
+        '  git push          the words "git push" next to each other',
+        '  prop*             wildcards within a word: propgen, prop-ctl',
+        '  /opt/vendor/run   a word with a / must be that exact path',
+        '  re:token=\\S+      a Python regular expression, searched anywhere',
+        '',
+        'Removing a pattern makes the commands it hid visible again, but only',
+        'in sessions whose CSV still has them: commands blacklisted while',
+        'their session was recorded were never written.',
+        '',
+        'The raw .trace files still contain everything; `acsle trace` hides',
+        'blacklisted commands, `acsle trace --raw` does not.',
+    ]
+
+    def run(self, scr):
+        curses.curs_set(0)
+        self.setup_colors()
+        scr.keypad(True)
+        while True:
+            self.draw(scr)
+            ch = scr.getch()
+            self.message = ''
+            h, _ = scr.getmaxyx()
+            page = self.layout(h)[0]
+            last = len(self.view) - 1
+            if ch in (ord('q'), ord('Q')):
+                return
+            elif ch in (curses.KEY_DOWN, ord('j')):
+                self.sel = min(last, self.sel + 1)
+            elif ch in (curses.KEY_UP, ord('k')):
+                self.sel = max(0, self.sel - 1)
+            elif ch in (curses.KEY_NPAGE, ord(' ')):
+                self.sel = min(last, self.sel + page)
+            elif ch in (curses.KEY_PPAGE, ord('b')):
+                self.sel = max(0, self.sel - page)
+            elif ch in (curses.KEY_HOME, ord('g')):
+                self.sel = 0
+            elif ch in (curses.KEY_END, ord('G')):
+                self.sel = max(0, last)
+            elif ch in (ord('\n'), curses.KEY_ENTER, curses.KEY_RIGHT, ord('l')):
+                self.view_selected(scr)
+            elif ch == ord('o'):
+                self.show_output = not self.show_output
+            elif ch == ord('f'):
+                text = self.prompt(scr, ' From (Tab completes, -2d, empty = any): ', self.from_text,
+                                   self.date_candidates)
+                if text is not None:
+                    self.set_range(text, self.to_text)
+            elif ch == ord('t'):
+                text = self.prompt(scr, ' To (Tab completes, now, empty = any): ', self.to_text,
+                                   self.date_candidates)
+                if text is not None:
+                    self.set_range(self.from_text, text)
+            elif ch == ord('s'):
+                text = self.prompt(scr, ' Session (Tab completes; 3, 3-7, user:3; empty = all): ',
+                                   self.session_text, self.session_candidates)
+                if text is not None:
+                    self.set_sessions(text)
+            elif ch == ord('S'):
+                if self.session_specs:
+                    self.set_sessions('')               # S again goes back to all sessions
+                elif self.view:
+                    sess = self.view[self.sel].session
+                    users = {e.session.user for e in self.entries}
+                    self.set_sessions(str(sess.number) if len(users) == 1
+                                      else '{}:{}'.format(sess.user, sess.number))
+            elif ch == ord('/'):
+                text = self.prompt(scr, ' Filter: ', self.filter)
+                if text is not None:
+                    self.filter = text.strip()
+                    self.refilter()
+            elif ch == ord('d'):
+                self.set_range('today', '')
+            elif ch == ord('w'):
+                self.set_range('-7d', '')
+            elif ch == ord('m'):
+                self.set_range('-30d', '')
+            elif ch == ord('a'):
+                self.set_range('', '')
+            elif ch == ord('x'):
+                self.blacklist_screen(scr)
+            elif ch == ord('r'):
+                self.blacklist.reload()
+                self.sessions = self.load()
+                self.entries = collect_entries(self.sessions)
+                self.refilter()
+                self.message = 'Reloaded: {} commands'.format(len(self.entries))
+            elif ch == ord('?'):
+                self.pager(scr, self.HELP, 'Help')
+
+
+def cmd_tui(args, sessions):
+    if curses is None:
+        sys.exit('acsle: the Python curses module is not installed')
+    for text, end in ((args.from_, False), (args.to, True)):
+        try:
+            parse_when(text, end)
+        except ValueError as e:
+            sys.exit('acsle: ' + str(e))
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit('acsle: tui needs an interactive terminal')
+    session_text = '' if args.session is None else str(args.session)
+    args.session = None             # a TUI filter you can change, not a fixed one
+    conf = load_config()
+    blacklist = Blacklist(conf['BLACKLIST_FILE'])
+    load = lambda: filter_sessions(discover(conf, blacklist), args)
+    browser = Browser(load, blacklist, args.from_, args.to, session_text)
+    os.environ.setdefault('ESCDELAY', '25')   # Esc cancels a prompt without a 1s lag
+    curses.wrapper(browser.run)
+
+
 def main():
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)   # quiet exit on `acsle ... | head`
 
@@ -342,6 +1254,20 @@ def main():
     p.add_argument('-i', '--ignore-case', action='store_true')
     p.add_argument('-o', '--output', action='store_true', help='also search command output')
     p.set_defaults(func=cmd_grep)
+
+    p = sub.add_parser('blacklist', help='list, add or remove commands that are never logged or shown')
+    p.add_argument('action', nargs='?', choices=['list', 'add', 'rm', 'remove'], default='list')
+    p.add_argument('patterns', nargs='*', metavar='PATTERN',
+                   help='word(s), wildcard or re:REGEX; quote patterns with spaces')
+    p.set_defaults(func=cmd_blacklist)
+
+    p = sub.add_parser('tui', help='interactive browser: pick a time range, scroll through its commands')
+    add_filters(p, session=True)
+    p.add_argument('--from', dest='from_', default='', metavar='WHEN',
+                   help='start of the range: YYYY-MM-DD [HH:MM], today, yesterday or -2d (default: no limit)')
+    p.add_argument('--to', default='', metavar='WHEN',
+                   help='end of the range; a plain date includes that whole day (default: no limit)')
+    p.set_defaults(func=cmd_tui)
 
     args = parser.parse_args()
     conf = load_config()

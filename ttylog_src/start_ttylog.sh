@@ -29,6 +29,7 @@ fi
 : ${CSV_DIR:=/var/log/analyze_cont}
 : ${ANNOTATOR_DIR:=/var/log/annotator}
 : ${MILESTONE_DIR:=/var/log/milestones}
+: ${BLACKLIST_FILE:=/etc/acsle/blacklist.conf}
 
 user_groups=$(groups)
 exit_flag=1
@@ -159,7 +160,7 @@ if [ -z "$SSH_ORIGINAL_COMMAND" ]; then
     setsid $sudo $ACSLE_LIBDIR/ttylog $TTY >> $LOGPATH 2>> $ERRPATH < /dev/null &
     PID_TTYLOG=$!
 
-    setsid $sudo python3 $ACSLE_LIBDIR/analyze_continuous.py ${LOGPATH} ${CONTCSVPATH} 2>/dev/null < /dev/null &
+    setsid $sudo python3 $ACSLE_LIBDIR/analyze_continuous.py ${LOGPATH} ${CONTCSVPATH} "${BLACKLIST_FILE}" 2>/dev/null < /dev/null &
     PID_CONTCSV=$!
 
     # Create an empty CSV file if no such file exists.

@@ -120,6 +120,7 @@ removes it on uninstall (but not on upgrade).
 | `/usr/bin/acsle` | CLI |
 | `/usr/bin/acsle-record` | Records the current session by hand (for `--no-sshd` installs) |
 | `/etc/acsle/acsle.conf` | Log directories. An upgrade never overwrites it; new defaults go to `acsle.conf.new` |
+| `/etc/acsle/blacklist.conf` | Commands that are never logged or shown. An upgrade never overwrites it |
 | `/etc/ssh/sshd_config.d/50-acsle.conf` | The `ForceCommand`. If sshd has no `Include` of that directory, it goes in a `# BEGIN acsle` block in `sshd_config`, above any `Match` block, instead |
 | `/var/log/ttylog/` | `ttylog.<host>.<user>.<N>.trace` (terminal text), `.err` (ttylog debug output), `count.<user>` |
 | `/var/log/analyze_cont/` | `analyze.<user>.<N>.csv`, one row per command |
@@ -142,6 +143,8 @@ acsle show 3          # commands and output of session 3
 acsle trace 3         # terminal replay of session 3
 acsle grep nmap       # search commands across sessions
 acsle export -o x.csv # merge sessions into one CSV (or --format json)
+acsle tui             # browse commands between two dates, interactively
+acsle blacklist       # commands that are never logged (sudo acsle blacklist add TOOL)
 ```
 
 See **[COMMANDS.md](COMMANDS.md)** for every option, examples, recipes and common mistakes.

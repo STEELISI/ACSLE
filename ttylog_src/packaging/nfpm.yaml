@@ -30,6 +30,9 @@ contents:
   - src: build/etc/acsle/acsle.conf
     dst: /etc/acsle/acsle.conf
     type: config|noreplace
+  - src: build/etc/acsle/blacklist.conf
+    dst: /etc/acsle/blacklist.conf
+    type: config|noreplace
   - dst: /var/log/ttylog
     type: dir
   - dst: /var/log/analyze_cont
