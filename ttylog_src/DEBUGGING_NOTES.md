@@ -38,9 +38,13 @@ sshd ForceCommand
             paths come from /etc/acsle/acsle.conf (TRACE_DIR, CSV_DIR, ...)
             start_up():
               - picks a session number (CNT) from /var/log/ttylog/count.$USER
-              - writes 3 header lines to the trace:
+              - creates /var/log/ttylog/node-id (a UUID) if it is missing; a reimage wipes it
+              - writes 6 header lines to the trace (analyze_continuous.py reads up to "Home directory"):
                   starting session w tty_sid:$CNT
                   User prompt is $USER@<short hostname>
+                  Session UUID is <uuid>        (unique even after count.$USER restarts)
+                  Node ID is <contents of node-id>
+                  Boot ID is </proc/sys/kernel/random/boot_id>
                   Home directory is $HOME
             background job 1: setsid sudo ttylog <pts>
               ttylog (Perl) finds the sshd process for the pts with `ps fauwwx`, then runs
