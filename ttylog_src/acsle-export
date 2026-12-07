@@ -1,0 +1,86 @@
+#!/bin/sh
+#
+# Read-only access to this node's ACSLE logs, for `acsle sync` on the XDC.
+#
+#   acsle-export version
+#   acsle-export list       node id, one "<kind><TAB><size><TAB><name>" line per log file,
+#                           then one "pattern<TAB><pattern>" line per blacklist pattern
+#   acsle-export fetch      reads "<kind> <name> <offset> <length>" lines on stdin; for each,
+#                           writes "<n>\n" and then n bytes of that file starting at offset
+#
+# kind is "trace" (TRACE_DIR) or "csv" (CSV_DIR). Only ttylog.*.trace and analyze.*.csv
+# names are accepted, so it can't read anything outside the two log directories.
+# start_ttylog.sh runs it without recording a session (see the top of that file).
+
+PROTOCOL=1
+
+conf=${ACSLE_CONF:-/etc/acsle/acsle.conf}
+TRACE_DIR=/var/log/ttylog
+CSV_DIR=/var/log/analyze_cont
+BLACKLIST_FILE=/etc/acsle/blacklist.conf
+if [ -r "$conf" ]; then
+    # Only the keys we need; the file is plain KEY=VALUE
+    v=$(sed -n 's/^TRACE_DIR=//p' "$conf" | tail -n 1); [ -n "$v" ] && TRACE_DIR=$v
+    v=$(sed -n 's/^CSV_DIR=//p' "$conf" | tail -n 1); [ -n "$v" ] && CSV_DIR=$v
+    v=$(sed -n 's/^BLACKLIST_FILE=//p' "$conf" | tail -n 1); [ -n "$v" ] && BLACKLIST_FILE=$v
+fi
+
+die() { echo "acsle-export: $*" >&2; exit 2; }
+
+# Prints the path for kind + name, or nothing if the name isn't a log file
+log_path() {
+    case $2 in */*|.*) return ;; esac
+    case $1:$2 in
+        trace:ttylog.*.trace) echo "$TRACE_DIR/$2" ;;
+        csv:analyze.*.csv)    echo "$CSV_DIR/$2" ;;
+    esac
+}
+
+size_of() { wc -c < "$1" | tr -d ' '; }
+
+case $1 in
+    version)
+        echo "acsle-export $PROTOCOL"
+        ;;
+    list)
+        if [ -s "$TRACE_DIR/node-id" ]; then
+            printf 'node\t%s\n' "$(head -n 1 "$TRACE_DIR/node-id")"
+        else
+            printf 'node\t\n'
+        fi
+        for f in "$TRACE_DIR"/ttylog.*.trace; do
+            [ -f "$f" ] && printf 'trace\t%s\t%s\n' "$(size_of "$f")" "${f##*/}"
+        done
+        for f in "$CSV_DIR"/analyze.*.csv; do
+            [ -f "$f" ] && printf 'csv\t%s\t%s\n' "$(size_of "$f")" "${f##*/}"
+        done
+        # The XDC hides these commands too (see blacklist.conf for the syntax)
+        if [ -r "$BLACKLIST_FILE" ]; then
+            sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$BLACKLIST_FILE" |
+                grep -v -e '^#' -e '^$' |
+                while IFS= read -r line; do printf 'pattern\t%s\n' "$line"; done
+        fi
+        exit 0   # the last [ -f ] may have been false (no CSVs yet)
+        ;;
+    fetch)
+        while read -r kind name offset length; do
+            case $offset$length in ''|*[!0-9]*) die "bad request: $kind $name $offset $length" ;; esac
+            path=$(log_path "$kind" "$name")
+            if [ -z "$path" ] || [ ! -f "$path" ]; then
+                echo 0
+                continue
+            fi
+            # Logs only grow, but never send more than is there now: the
+            # count we print must match the bytes that follow it
+            avail=$(( $(size_of "$path") - offset ))
+            [ "$avail" -lt 0 ] && avail=0
+            [ "$length" -gt "$avail" ] && length=$avail
+            echo "$length"
+            [ "$length" -gt 0 ] && tail -c "+$((offset + 1))" "$path" | head -c "$length"
+        done
+        exit 0
+        ;;
+    *)
+        die "usage: acsle-export version|list|fetch"
+        ;;
+esac

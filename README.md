@@ -119,10 +119,11 @@ removes it on uninstall (but not on upgrade).
 | `/usr/lib/acsle/` | `script.sh` (the `ForceCommand` target), `start_ttylog.sh`, `ttylog`, `analyze_continuous.py` |
 | `/usr/bin/acsle` | CLI |
 | `/usr/bin/acsle-record` | Records the current session by hand (for `--no-sshd` installs) |
+| `/usr/bin/acsle-export` | Read-only access to the logs for `acsle sync` on the XDC |
 | `/etc/acsle/acsle.conf` | Log directories. An upgrade never overwrites it; new defaults go to `acsle.conf.new` |
 | `/etc/acsle/blacklist.conf` | Commands that are never logged or shown. An upgrade never overwrites it |
 | `/etc/ssh/sshd_config.d/50-acsle.conf` | The `ForceCommand`. If sshd has no `Include` of that directory, it goes in a `# BEGIN acsle` block in `sshd_config`, above any `Match` block, instead |
-| `/var/log/ttylog/` | `ttylog.<host>.<user>.<N>.trace` (terminal text), `.err` (ttylog debug output), `count.<user>` |
+| `/var/log/ttylog/` | `ttylog.<host>.<user>.<N>.trace` (terminal text), `.err` (ttylog debug output), `count.<user>`, `node-id` (new after every reimage) |
 | `/var/log/analyze_cont/` | `analyze.<user>.<N>.csv`, one row per command |
 
 ## Checking it works
@@ -148,6 +149,19 @@ acsle blacklist       # commands that are never logged (sudo acsle blacklist add
 ```
 
 See **[COMMANDS.md](COMMANDS.md)** for every option, examples, recipes and common mistakes.
+
+## Collecting logs on the XDC
+
+On SPHERE, nodes are wiped when a materialization ends. The `acsle` Python
+package on the XDC copies every node's sessions into one SQLite database on
+`/project`: when you leave a node, every 5 minutes, and with `acsle sync --final`
+before you dematerialize. Datasette shows the database in a web browser. See
+**[xdc/README.md](xdc/README.md)** for setup.
+
+```sh
+pipx install 'git+https://github.com/STEELISI/ACSLE.git#subdirectory=xdc'   # on the XDC
+acsle xdc init --project <project>
+```
 
 ## Uninstall
 
