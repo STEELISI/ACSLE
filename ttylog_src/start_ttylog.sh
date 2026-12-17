@@ -31,6 +31,19 @@ fi
 : ${MILESTONE_DIR:=/var/log/milestones}
 : ${BLACKLIST_FILE:=/etc/acsle/blacklist.conf}
 
+# `acsle sync` on the XDC reads the logs with acsle-export. Run it directly so
+# each sync isn't recorded as a session (which would copy the logs into new
+# traces). acsle-export only reads the two log directories and the blacklist,
+# so this lets nothing else run unrecorded. Words are split without globbing.
+case "$SSH_ORIGINAL_COMMAND" in
+    acsle-export|"acsle-export "*)
+        set -f
+        set -- $SSH_ORIGINAL_COMMAND
+        shift
+        exec acsle-export "$@"
+        ;;
+esac
+
 user_groups=$(groups)
 exit_flag=1
 
@@ -130,8 +143,26 @@ function start_up {
     $sudo chmod ugo+rw $ERRPATH
 
     
+    # IDs for the XDC database. count.<user> starts over at 0 after a reimage,
+    # so the session UUID is what tells sessions apart. node-id lives as long
+    # as the logs on this disk do; a reimage wipes it and a new one is made.
+    NODEID_FILE=$TRACE_DIR/node-id
+    if ! $sudo [ -s "$NODEID_FILE" ]; then
+        cat /proc/sys/kernel/random/uuid | $sudo tee "$NODEID_FILE" > /dev/null
+        $sudo chmod 644 "$NODEID_FILE"
+    fi
+    NODE_ID=$($sudo head -n 1 "$NODEID_FILE")
+    SESSION_UUID=$(cat /proc/sys/kernel/random/uuid)
+    BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
+    export ACSLE_SESSION_UUID=$SESSION_UUID
+
+    # analyze_continuous.py reads the header up to the "Home directory" line,
+    # so new header lines go before it
     echo "starting session w tty_sid:$CNT" >> $LOGPATH
     echo "User prompt is ${USER}@${HN%%.*}" >> $LOGPATH
+    echo "Session UUID is ${SESSION_UUID}" >> $LOGPATH
+    echo "Node ID is ${NODE_ID}" >> $LOGPATH
+    echo "Boot ID is ${BOOT_ID}" >> $LOGPATH
     echo "Home directory is ${HOME}" >> $LOGPATH
 
    }

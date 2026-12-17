@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "acsle"
+dynamic = ["version"]
+description = "Collect ACSLE terminal session logs from SPHERE experiment nodes into a database on the XDC"
+readme = "README.md"
+license = { text = "GPL-2.0" }
+requires-python = ">=3.8"
+# Standard library only, so `pipx install` works on any XDC without build tools
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/STEELISI/ACSLE"
+
+[project.scripts]
+acsle = "acsle.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "acsle.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+acsle = ["schema.sql"]

@@ -27,6 +27,8 @@ contents:
     dst: /usr/bin/acsle
   - src: build/usr/bin/acsle-record
     dst: /usr/bin/acsle-record
+  - src: build/usr/bin/acsle-export
+    dst: /usr/bin/acsle-export
   - src: build/etc/acsle/acsle.conf
     dst: /etc/acsle/acsle.conf
     type: config|noreplace

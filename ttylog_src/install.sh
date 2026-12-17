@@ -209,7 +209,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
     fi
     if [ "$DO_FILES" -eq 1 ]; then
         rm -rf "$LIBDIR"
-        rm -f "$PREFIX/bin/acsle" "$PREFIX/bin/acsle-record" /etc/acsle/acsle.conf.new
+        rm -f "$PREFIX/bin/acsle" "$PREFIX/bin/acsle-record" "$PREFIX/bin/acsle-export" /etc/acsle/acsle.conf.new
         if [ "$PURGE" -eq 1 ]; then
             rm -rf /etc/acsle /var/log/ttylog /var/log/analyze_cont /var/log/annotator
             log "removed files, config and logs"
